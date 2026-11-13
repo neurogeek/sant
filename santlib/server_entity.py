@@ -1,7 +1,7 @@
 from time import time
 from collections import defaultdict
 from enum import Enum
-import events
+from santlib import events
 
 class Weekday(Enum):
     MONDAY = 0
