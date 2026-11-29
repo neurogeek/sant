@@ -26,4 +26,4 @@ santlib/plugins/__pycache__/__init__.cpython-314.pyc
 santlib/plugins/__pycache__/compute.cpython-314.pyc
 santlib/plugins/__pycache__/plugin_base.cpython-314.pyc
 santlib/plugins/__pycache__/process_allowlist.cpython-314.pyc
-*/*.cpython.*
+*/*.cpython.*.pyc
