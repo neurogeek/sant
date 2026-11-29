@@ -29,7 +29,7 @@ class SANT_Server:
             for plugin in plugins:
                 if not all([getattr(plugin, 'SANT_MODULE_NAME', None),
                             getattr(plugin, 'SANT_MODULE_VERSION', None),
-                            getattr(plugin, 'SANT_MODULE_RESPONSES', None),
+                            getattr(plugin, 'SANT_MODULE_RESPONSES', None) is not None,
                             getattr(plugin, 'SANT_CLIENT_FIELDS', None)]):
                     raise exceptions.InvalidPluginError(f'Plugin {getattr(plugin, "__name__", plugin)} is invalid.')
                 self.plugins_version[plugin.SANT_MODULE_NAME] = plugin.SANT_MODULE_VERSION

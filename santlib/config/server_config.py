@@ -4,8 +4,10 @@ KNOWLEDGE_BASE_DIR_PATH = 'config/KB'
 
 from santlib.plugins import compute
 from santlib.plugins import process_allowlist
+from santlib.plugins import os_allowlist
 
 SANT_PLUGINS = [
     compute,
-    process_allowlist
+    process_allowlist,
+    os_allowlist
 ]

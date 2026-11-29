@@ -232,7 +232,9 @@ def main(argv: list[str] | None = None) -> int:
         if monitoring:
             # The client starts its sampling/inventory/output workers and
             # waits for the duration or a stop request. None runs indefinitely.
-            client.run(duration=args.duration)
+            m = client.run_once()
+            print("output: ", m)
+            #client.run(duration=args.duration)
         else:
             # Discovery produces one local startup event, then returns.
             client.run_baseline()

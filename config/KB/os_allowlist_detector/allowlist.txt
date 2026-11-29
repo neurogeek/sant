@@ -1,0 +1,4 @@
+# Authorized OS Environments (name|version|architecture)
+Darwin|24.1.0|arm64
+Linux|6.6.0|x86_64
+Windows|10.0.22631|AMD64

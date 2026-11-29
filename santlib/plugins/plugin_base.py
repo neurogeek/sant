@@ -31,6 +31,7 @@ from dataclasses import dataclass
 from typing import Any, Dict, List, Union
 
 from santlib import exceptions
+from santlib.config import server_config
 
 # ---------------------------------------------------------------------------
 # Plugin Operating Modes
@@ -140,6 +141,7 @@ class SANT_Plugin:
         self.fields: List[str] = fields
         self.version: Union[float, str] = version
         self.operating_mode: int = LEARNING
+        self.kb_path = server_config.KNOWLEDGE_BASE_DIR_PATH
 
     def get_name(self) -> str:
         """Returns the identifying name of the plugin.

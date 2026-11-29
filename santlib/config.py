@@ -121,3 +121,17 @@ class ClientConfig:
     def to_dict(self) -> dict:
         """Return the JSON-compatible settings for configuration tooling."""
         return asdict(self)
+
+
+# Re-export submodules from santlib/config/ directory if requested
+try:
+    import importlib.util as _importlib_util
+    import os as _os
+    _server_config_path = _os.path.join(_os.path.dirname(__file__), "config", "server_config.py")
+    if _os.path.exists(_server_config_path):
+        _spec = _importlib_util.spec_from_file_location("santlib.config.server_config", _server_config_path)
+        if _spec and _spec.loader:
+            server_config = _importlib_util.module_from_spec(_spec)
+            _spec.loader.exec_module(server_config)
+except Exception:
+    pass

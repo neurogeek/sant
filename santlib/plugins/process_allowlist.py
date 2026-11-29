@@ -34,6 +34,9 @@ SANT_MODULE_RESPONSES = plugin_base.MULTIPLE_RESPONSES
 # Threshold for temporal/frequency anomaly alerts (0.0 to 1.0 scale).
 ALERT_THRESHOLD = 0.8
 
+# DailyDistribution alias for backwards compatibility
+DailyDistribution = ScalarWelfordNormalizer
+
 
 class SingleProcessDistribution:
     """Maintains weekly temporal distributions for a single process.
