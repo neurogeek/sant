@@ -14,9 +14,11 @@ This test suite validates the core abstractions and contracts defined in `plugin
    - Confirms abstract `ingest_batch()` raises `NotImplementedError` when called on the base class.
 """
 
+import io
 import os
 import tempfile
 import unittest
+from contextlib import redirect_stdout
 
 from santlib import exceptions
 from santlib.plugins import plugin_base
@@ -118,7 +120,7 @@ class TestPluginBase(unittest.TestCase):
         required_fields = ["timestamp", "cpu", "memory"]
         plugin_version = 1.0
 
-        # Instantiate with host_name and default HOST plugin_type
+        # Instantiate with host_name and default HOST plugin_type.
         plugin = plugin_base.SANT_Plugin(
             name=plugin_name,
             fields=required_fields,
@@ -135,23 +137,23 @@ class TestPluginBase(unittest.TestCase):
         self.assertEqual(plugin.get_plugin_type(), plugin_base.HOST)
         self.assertEqual(plugin.get_operating_mode(), plugin_base.LEARNING)
 
-        # Update host_name and plugin_type
+        # Update host_name and plugin_type.
         plugin.set_host_name("db-server-02")
         self.assertEqual(plugin.get_host_name(), "db-server-02")
         plugin.set_plugin_type(plugin_base.GLOBAL)
         self.assertEqual(plugin.get_plugin_type(), plugin_base.GLOBAL)
         self.assertEqual(plugin.plugin_type, plugin_base.GLOBAL)
 
-        # Invalid plugin_type raises InvalidArgumentError
+        # Invalid plugin_type raises InvalidArgumentError.
         with self.assertRaises(exceptions.InvalidArgumentError):
             plugin.set_plugin_type(999)
 
-        # Updating host_name to empty on HOST plugin raises InvalidArgumentError
+        # Updating host_name to empty on HOST plugin raises InvalidArgumentError.
         plugin.set_plugin_type(plugin_base.HOST)
         with self.assertRaises(exceptions.InvalidArgumentError):
             plugin.set_host_name("")
 
-        # Instantiating HOST plugin without host_name raises InvalidArgumentError
+        # Instantiating HOST plugin without host_name raises InvalidArgumentError.
         with self.assertRaises(exceptions.InvalidArgumentError):
             plugin_base.SANT_Plugin(
                 name="HostDetectorNoHost",
@@ -178,7 +180,7 @@ class TestPluginBase(unittest.TestCase):
 
         Directory pattern: <self.kb_path>/<plug_name>/<'global' or host>/model_<version>.ckpt
         """
-        # 1. Host plugin with explicit host_name
+        # 1. Host plugin with explicit host_name.
         host_plugin = plugin_base.SANT_Plugin(
             name="Compute Anomaly Detector",
             fields=["cpu"],
@@ -193,7 +195,7 @@ class TestPluginBase(unittest.TestCase):
         )
         self.assertEqual(host_plugin.get_checkpoint_path(), expected_host_path)
 
-        # 2. Host plugin without host_name must raise InvalidArgumentError
+        # 2. Host plugin without host_name must raise InvalidArgumentError.
         with self.assertRaises(exceptions.InvalidArgumentError):
             plugin_base.SANT_Plugin(
                 name="Process Allowlist Detector",
@@ -203,7 +205,7 @@ class TestPluginBase(unittest.TestCase):
                 plugin_type=plugin_base.HOST,
             )
 
-        # 3. Global plugin (always 'global' scope, host_name optional)
+        # 3. Global plugin (always 'global' scope, host_name optional).
         global_plugin_no_host = plugin_base.SANT_Plugin(
             name="OS Allowlist Detector",
             fields=["os"],
@@ -217,7 +219,7 @@ class TestPluginBase(unittest.TestCase):
         )
         self.assertEqual(global_plugin_no_host.get_checkpoint_path(), expected_global_no_host)
 
-        # 3. Global plugin (always 'global' scope)
+        # 3. Global plugin (always 'global' scope).
         global_plugin = plugin_base.SANT_Plugin(
             name="OS Allowlist Detector",
             fields=["os"],
@@ -245,13 +247,13 @@ class TestPluginBase(unittest.TestCase):
             plugin.set_operating_mode(plugin_base.DETECTING)
             plugin.custom_state = {"learned_count": 42}
 
-            # Save checkpoint
+            # Save checkpoint.
             saved_path = plugin.save_checkpoint()
             self.assertTrue(os.path.exists(saved_path))
             expected_path = os.path.join(temp_dir, "custom_detector", "host-abc", "model_1.0.ckpt")
             self.assertEqual(saved_path, expected_path)
 
-            # Test loading into a new instance
+            # Test loading into a new instance.
             fresh_plugin = plugin_base.SANT_Plugin(
                 name="Custom Detector",
                 fields=["field1"],
@@ -262,12 +264,12 @@ class TestPluginBase(unittest.TestCase):
             fresh_plugin.kb_path = temp_dir
             self.assertEqual(fresh_plugin.get_operating_mode(), plugin_base.LEARNING)
 
-            # Restore from checkpoint
+            # Restore from checkpoint.
             restored = fresh_plugin.load_checkpoint()
             self.assertEqual(restored.get_operating_mode(), plugin_base.DETECTING)
             self.assertEqual(getattr(restored, "custom_state", None), {"learned_count": 42})
 
-            # Test explicit path override for save and load
+            # Test explicit path override for save and load.
             alt_path = os.path.join(temp_dir, "alt_model.ckpt")
             written_path = plugin.save_checkpoint(alt_path)
             self.assertEqual(written_path, alt_path)
@@ -297,6 +299,57 @@ class TestPluginBase(unittest.TestCase):
             plugin.kb_path = temp_dir
             with self.assertRaises(exceptions.FileNotFoundError):
                 plugin.load_checkpoint()
+
+    def test_checkpoint_version_in_filename_and_no_fallback_on_version_mismatch(self):
+        """Verifies checkpoint filename contains version, no fallback occurs on mismatch, and warning prints."""
+        with tempfile.TemporaryDirectory() as temp_dir:
+            # 1. Save checkpoint for version 1.0.
+            v1_plugin = plugin_base.SANT_Plugin(
+                name="Version Detector",
+                fields=["f1"],
+                version=1.0,
+                host_name="node-1",
+                plugin_type=plugin_base.HOST,
+            )
+            v1_plugin.kb_path = temp_dir
+            v1_path = v1_plugin.save_checkpoint()
+
+            # Verify the filename contains the version.
+            self.assertTrue(v1_path.endswith("model_1.0.ckpt"))
+            self.assertTrue(os.path.exists(v1_path))
+
+            # 2. Instantiate live plugin with version 2.0 pointing to same KB dir.
+            v2_plugin = plugin_base.SANT_Plugin(
+                name="Version Detector",
+                fields=["f1"],
+                version=2.0,
+                host_name="node-1",
+                plugin_type=plugin_base.HOST,
+            )
+            v2_plugin.kb_path = temp_dir
+
+            # Verify has_checkpoint() returns False (no fallback to model_1.0.ckpt) and prints warning.
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                has_ckpt = v2_plugin.has_checkpoint()
+            self.assertFalse(has_ckpt)
+            output = buf.getvalue()
+            self.assertIn("Warning", output)
+            self.assertIn("will not be used as fallback", output)
+
+            # Verify load_checkpoint() raises FileNotFoundError with no fallback and prints warning.
+            buf2 = io.StringIO()
+            with redirect_stdout(buf2):
+                with self.assertRaises(exceptions.FileNotFoundError):
+                    v2_plugin.load_checkpoint()
+            self.assertIn("Warning", buf2.getvalue())
+
+            # Verify explicit path load with mismatch prints warning.
+            buf3 = io.StringIO()
+            with redirect_stdout(buf3):
+                v2_plugin.load_checkpoint(v1_path)
+            self.assertIn("Warning", buf3.getvalue())
+            self.assertIn("does not match live plugin version", buf3.getvalue())
 
 
 if __name__ == "__main__":

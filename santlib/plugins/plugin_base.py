@@ -34,6 +34,7 @@ import sys
 from typing import Any, Dict, List, Optional, Union
 
 from santlib import exceptions
+from santlib.utils import LOG_ERROR
 
 
 # ---------------------------------------------------------------------------
@@ -45,7 +46,7 @@ LEARNING: int = 0
 DETECTING: int = 1
 
 # ---------------------------------------------------------------------------
-# Plugin Type
+# Plugin Type.
 # ---------------------------------------------------------------------------
 # Global plugins maintain a single baseline across all client hosts.
 GLOBAL: int = 0
@@ -74,7 +75,7 @@ def plugin_type_to_string(plugin_type: Union[int, str]) -> str:
     )
 
 # ---------------------------------------------------------------------------
-# Plugin Response Types
+# Plugin Response Types.
 # ---------------------------------------------------------------------------
 # Plugin emits a single aggregated SANT_Plugin_Resp per ingested batch.
 SINGLE_RESPONSE: int = 0
@@ -181,7 +182,7 @@ class SANT_Plugin:
         self.fields: List[str] = fields
         self.version: Union[float, str] = version
 
-        # Resolve plugin type: explicit argument, or module's SANT_PLUGIN_TYPE, defaulting to HOST
+        # Resolve plugin type: explicit argument, or module's SANT_PLUGIN_TYPE, defaulting to HOST.
         if plugin_type is not None:
             self.plugin_type: int = plugin_type
         else:
@@ -342,8 +343,61 @@ class SANT_Plugin:
         """
         return os.path.join(self.get_checkpoint_dir(), f"model_{self.version}.ckpt")
 
+    def _extract_version_from_path(self, path: str) -> Optional[str]:
+        """Extracts the model version string from a checkpoint file path, if present.
+
+        Args:
+            path: Filesystem path to the checkpoint file.
+
+        Returns:
+            Extracted version string, or None if filename does not match model_<version>.ckpt.
+        """
+        filename = os.path.basename(path)
+        if filename.startswith("model_") and filename.endswith(".ckpt"):
+            return filename[len("model_") : -len(".ckpt")]
+        return None
+
+    def get_existing_checkpoint_path(self) -> Optional[str]:
+        """Returns the checkpoint file path matching the live plugin version if it exists.
+
+        Returns:
+            Filesystem path to the matching checkpoint file, or None if it does not exist.
+        """
+        exact_path = self.get_checkpoint_path()
+        if os.path.exists(exact_path):
+            return exact_path
+        return None
+
+    def has_checkpoint(self) -> bool:
+        """Checks whether a serialized checkpoint file exists for this plugin.
+
+        Strictly checks for a checkpoint file matching the current plugin version.
+        No fallback to checkpoints of different versions is performed.
+
+        Returns:
+            True if a matching checkpoint file exists on disk, False otherwise.
+        """
+        target_path = self.get_checkpoint_path()
+        if os.path.exists(target_path):
+            return True
+
+        # Check if checkpoints for other versions exist to warn that no fallback is applied.
+        ckpt_dir = self.get_checkpoint_dir()
+        if os.path.exists(ckpt_dir):
+            other_ckpts = [f for f in os.listdir(ckpt_dir) if f.endswith(".ckpt")]
+            if other_ckpts:
+                LOG_ERROR(
+                    f"Warning: Checkpoint for live plugin '{self.name}' version '{self.version}' "
+                    f"not found at '{target_path}'. Existing checkpoints {other_ckpts} "
+                    f"will not be used as fallback."
+                )
+        return False
+
     def save_checkpoint(self, path: Optional[str] = None) -> str:
         """Serializes and saves the plugin's state to disk.
+
+        Checkpoints are saved with the version in the filename
+        (e.g., model_<version>.ckpt).
 
         Args:
             path: Optional custom filesystem path override. If None, saves to
@@ -364,10 +418,14 @@ class SANT_Plugin:
     def load_checkpoint(self, path: Optional[str] = None) -> "SANT_Plugin":
         """Loads and restores plugin state from a serialized checkpoint on disk.
 
+        Strictly loads from the checkpoint path matching the live plugin version,
+        or the explicitly provided path. No fallback to other versions is performed.
+        If the version in the file path does not match the live plugin version,
+        a warning is shown.
+
         Args:
-            path: Optional filesystem path override. If omitted, defaults to standard
-                checkpoint path:
-                `<self.kb_path>/<plug_name>/<'global' or host>/model_<version>.ckpt`.
+            path: Optional filesystem path override. If omitted, defaults to
+                the exact version checkpoint path get_checkpoint_path().
 
         Returns:
             The plugin instance with loaded state.
@@ -375,17 +433,54 @@ class SANT_Plugin:
         Raises:
             exceptions.FileNotFoundError: If checkpoint file does not exist.
         """
+        current_version = self.version
         target_path = path or self.get_checkpoint_path()
+
+        # Verify whether the file path version matches the live plugin version.
+        path_version = self._extract_version_from_path(target_path)
+        if path_version is not None and str(path_version) != str(self.version):
+            LOG_ERROR(
+                f"Warning: Checkpoint file path version '{path_version}' "
+                f"does not match live plugin version '{self.version}' for '{self.name}'. "
+                f"No fallback will be applied."
+            )
+
         if not os.path.exists(target_path):
+            # Warn if other version checkpoints exist in the directory with no fallback.
+            ckpt_dir = self.get_checkpoint_dir()
+            if os.path.exists(ckpt_dir):
+                other_ckpts = [f for f in os.listdir(ckpt_dir) if f.endswith(".ckpt")]
+                if other_ckpts:
+                    LOG_ERROR(
+                        f"Warning: No checkpoint matching live plugin version '{self.version}' "
+                        f"found at '{target_path}'. Existing checkpoints {other_ckpts} "
+                        f"will not be used as fallback."
+                    )
             raise exceptions.FileNotFoundError(f"Checkpoint file not found: {target_path}")
 
         with open(target_path, "rb") as f:
             loaded = pickle.load(f)
 
+        checkpoint_version = getattr(loaded, "version", None) if isinstance(loaded, SANT_Plugin) else (
+            loaded.get("version") if isinstance(loaded, dict) else None
+        )
+
+        if checkpoint_version is not None and str(checkpoint_version) != str(self.version):
+            LOG_ERROR(
+                f"Warning: Serialized checkpoint version '{checkpoint_version}' "
+                f"does not match live plugin version '{self.version}'."
+            )
+
         if isinstance(loaded, SANT_Plugin):
             self.__dict__.update(loaded.__dict__)
         elif isinstance(loaded, dict):
             self.__dict__.update(loaded)
+
+        # If checkpoint version differs from live plugin version, override version and reset mode to LEARNING.
+        if checkpoint_version is not None and str(checkpoint_version) != str(self.version):
+            self.version = current_version
+            self.set_operating_mode(LEARNING)
+
         return self
 
     def ingest_batch(self, batch: Any) -> Any:
