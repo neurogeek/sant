@@ -30,6 +30,7 @@ SANT_MODULE_NAME = 'Process Allowlist Detector'
 SANT_MODULE_VERSION = 1.0
 SANT_CLIENT_FIELDS = ['timestamp', 'process_list']
 SANT_MODULE_RESPONSES = plugin_base.MULTIPLE_RESPONSES
+SANT_PLUGIN_TYPE = plugin_base.HOST
 
 # Threshold for temporal/frequency anomaly alerts (0.0 to 1.0 scale).
 ALERT_THRESHOLD = 0.8
@@ -124,9 +125,22 @@ class ProcessAllowlistDetector(plugin_base.SANT_Plugin):
          bucket exceeds the historical threshold (alert=True if score >= ALERT_THRESHOLD).
     """
 
-    def __init__(self):
-        """Initializes the Process Allowlist Detector."""
-        super().__init__(SANT_MODULE_NAME, SANT_CLIENT_FIELDS, SANT_MODULE_VERSION)
+    def __init__(self, host_name: str):
+        """Initializes the Process Allowlist Detector.
+
+        Args:
+            host_name: Required identifier of the host machine being monitored.
+        """
+        if not host_name:
+            raise exceptions.InvalidArgumentError(
+                "ProcessAllowlistDetector is a HOST-type plugin and requires a valid host_name."
+            )
+        super().__init__(
+            SANT_MODULE_NAME,
+            SANT_CLIENT_FIELDS,
+            SANT_MODULE_VERSION,
+            host_name=host_name,
+        )
         self.single_process_stats: dict[str, SingleProcessDistribution] = {}
 
     def lock_for_detection(self):

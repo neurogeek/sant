@@ -32,11 +32,12 @@ SANT_CLIENT_FIELDS: List[str] = ["os"]
 
 # Emits a single aggregated response per batch
 SANT_MODULE_RESPONSES: int = plugin_base.SINGLE_RESPONSE
+SANT_PLUGIN_TYPE: int = plugin_base.GLOBAL
 
-# Alert threshold for allowlist violations (0.0 or 1.0)
+# Alert threshold for allowlist violations (0.0 or 1.0).
 ALERT_THRESHOLD: float = 1.0
 
-# Default knowledge base subfolder and allowlist filename
+# Default knowledge base subfolder and allowlist filename.
 DEFAULT_KB_DIR_NAME: str = "os_allowlist_detector"
 DEFAULT_ALLOWLIST_FILENAME: str = "allowlist.txt"
 
@@ -56,17 +57,20 @@ class OSAllowlistDetector(plugin_base.SANT_Plugin):
     def __init__(
         self,
         allowlist_file_path: Optional[str] = None,
+        host_name: Optional[str] = None,
     ) -> None:
         """Initializes the OS Allowlist Detector and loads the allowlist from KB storage.
 
         Args:
             allowlist_file_path: Optional override path for the allowlist file.
                 If None, defaults to os.path.sep.join([self.kb_path, 'os_allowlist_detector', 'allowlist.txt']).
+            host_name: Ignored for global plugins (retained for SANT_Plugin API compliance).
         """
         super().__init__(
             name=SANT_MODULE_NAME,
             fields=SANT_CLIENT_FIELDS,
             version=SANT_MODULE_VERSION,
+            host_name=host_name,
         )
         # This plug-in is 'static', meaning that it doesn't have a LEARNING mode and that
         # it is provided with a pre-defined list of allowed values.

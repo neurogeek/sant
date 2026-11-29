@@ -28,13 +28,16 @@ Response Multiplicity:
 """
 
 from dataclasses import dataclass
-from typing import Any, Dict, List, Union
+import os
+import pickle
+import sys
+from typing import Any, Dict, List, Optional, Union
 
 from santlib import exceptions
-from santlib.config import server_config
+
 
 # ---------------------------------------------------------------------------
-# Plugin Operating Modes
+# Plugin Operating Mode.
 # ---------------------------------------------------------------------------
 # In LEARNING mode, plugins update statistical baselines and do not emit alerts.
 LEARNING: int = 0
@@ -42,7 +45,36 @@ LEARNING: int = 0
 DETECTING: int = 1
 
 # ---------------------------------------------------------------------------
-# Plugin Response Multiplicity
+# Plugin Type
+# ---------------------------------------------------------------------------
+# Global plugins maintain a single baseline across all client hosts.
+GLOBAL: int = 0
+# Host-specific plugins maintain independent baselines per client host.
+HOST: int = 1
+
+
+def plugin_type_to_string(plugin_type: Union[int, str]) -> str:
+    """Converts a plugin type constant or identifier to human-readable string.
+
+    Args:
+        plugin_type: Integer constant (GLOBAL=0, HOST=1) or string ('GLOBAL', 'HOST').
+
+    Returns:
+        String representation ('GLOBAL' or 'HOST').
+
+    Raises:
+        exceptions.InvalidArgumentError: If plugin_type is unrecognized.
+    """
+    if plugin_type in (GLOBAL, "GLOBAL", "global"):
+        return "GLOBAL"
+    if plugin_type in (HOST, "HOST", "host"):
+        return "HOST"
+    raise exceptions.InvalidArgumentError(
+        f"Plugin type {plugin_type} not found in plugin_base.plugin_type_to_string"
+    )
+
+# ---------------------------------------------------------------------------
+# Plugin Response Types
 # ---------------------------------------------------------------------------
 # Plugin emits a single aggregated SANT_Plugin_Resp per ingested batch.
 SINGLE_RESPONSE: int = 0
@@ -109,19 +141,43 @@ class SANT_Plugin_Resp:
         }
 
 
+class _CheckpointLoaderDescriptor:
+    """Descriptor enabling checkpoint loading on both instances and classes."""
+
+    def __init__(self, func: Any):
+        self.func = func
+        self.__doc__ = getattr(func, "__doc__", None)
+
+    def __get__(self, instance: Any, owner: Any) -> Any:
+        if instance is None:
+            def _cls_loader(path: str) -> Any:
+                return owner.load_from_checkpoint(path)
+            _cls_loader.__doc__ = self.__doc__
+            return _cls_loader
+
+        def _inst_loader(path: Optional[str] = None) -> Any:
+            return self.func(instance, path)
+        _inst_loader.__doc__ = self.__doc__
+        return _inst_loader
+
+
 class SANT_Plugin:
     """Base class for all SANT server-side anomaly detection plugins.
 
     Plugins derive from this class to participate in the SANT telemetry ingestion
     lifecycle. Each plugin declares its metadata (name, version, required client
-    telemetry fields) and manages its operating lifecycle mode (`LEARNING` vs
-    `DETECTING`).
+    telemetry fields, scope/type), manages its operating lifecycle mode (`LEARNING`
+    vs `DETECTING`), associates with an optional target `host_name`, and supports
+    checkpoint serialization to and from disk.
 
     Attributes:
         name: Human-readable name of the plugin module.
         fields: List of client telemetry field names required for ingestion.
         version: Module version number or identifier.
+        host_name: Identifier of the target host (for HOST-type plugins), or None.
+        plugin_type: Scope identifier (GLOBAL=0 or HOST=1).
         operating_mode: Current lifecycle mode (LEARNING=0 or DETECTING=1).
+        kb_path: Base directory path for knowledge base artifacts and checkpoints.
     """
 
     def __init__(
@@ -129,19 +185,52 @@ class SANT_Plugin:
         name: str,
         fields: List[str],
         version: Union[float, str],
+        host_name: Optional[str] = None,
+        plugin_type: Optional[int] = None,
     ) -> None:
-        """Initializes plugin metadata and sets initial mode to LEARNING.
+        """Initializes plugin metadata, host scope, and sets initial mode to LEARNING.
 
         Args:
             name: Identifying name of the plugin (e.g. 'Compute Anomaly Detector').
             fields: List of required telemetry fields from SANT client events.
             version: Semantic or numeric version of the plugin module.
+            host_name: Optional host identifier for host-specific plugins.
+            plugin_type: Optional plugin type override (defaults to module's SANT_PLUGIN_TYPE).
         """
         self.name: str = name
         self.fields: List[str] = fields
         self.version: Union[float, str] = version
+
+        # Resolve plugin type: explicit argument, or module's SANT_PLUGIN_TYPE, defaulting to HOST
+        if plugin_type is not None:
+            self.plugin_type: int = plugin_type
+        else:
+            mod = sys.modules.get(self.__class__.__module__)
+            self.plugin_type: int = getattr(mod, "SANT_PLUGIN_TYPE", HOST)
+
+        if self.plugin_type == HOST and not host_name:
+            raise exceptions.InvalidArgumentError(
+                f"Plugin '{self.name}' is of HOST type and requires a valid 'host_name'."
+            )
+
+        self.host_name: Optional[str] = host_name
         self.operating_mode: int = LEARNING
-        self.kb_path = server_config.KNOWLEDGE_BASE_DIR_PATH
+        try:
+            from santlib.config import server_config
+            self.kb_path: str = getattr(server_config, "KNOWLEDGE_BASE_DIR_PATH", "config/KB")
+        except Exception:
+            self.kb_path: str = "config/KB"
+
+    @property
+    def plug_name(self) -> str:
+        """Normalized plugin name used in filesystem directory paths."""
+        if hasattr(self, "_plug_name") and self._plug_name:
+            return self._plug_name
+        return self.name.lower().replace(" ", "_")
+
+    @plug_name.setter
+    def plug_name(self, value: str) -> None:
+        self._plug_name = value
 
     def get_name(self) -> str:
         """Returns the identifying name of the plugin.
@@ -167,6 +256,57 @@ class SANT_Plugin:
         """
         return self.version
 
+    def get_host_name(self) -> Optional[str]:
+        """Returns the host name associated with this plugin instance.
+
+        Returns:
+            Host name string, or None if host-agnostic / not specified.
+        """
+        return self.host_name
+
+    def set_host_name(self, host_name: Optional[str]) -> None:
+        """Sets or updates the host name associated with this plugin instance.
+
+        Args:
+            host_name: Host name identifier or None.
+
+        Raises:
+            exceptions.InvalidArgumentError: If plugin is of HOST type and host_name is empty/None.
+        """
+        if self.plugin_type == HOST and not host_name:
+            raise exceptions.InvalidArgumentError(
+                f"Plugin '{self.name}' is of HOST type and requires a valid 'host_name'."
+            )
+        self.host_name = host_name
+
+    def get_plugin_type(self) -> int:
+        """Returns the plugin type (GLOBAL=0 or HOST=1).
+
+        Returns:
+            Integer constant representing the plugin type.
+        """
+        return self.plugin_type
+
+    def set_plugin_type(self, plugin_type: int) -> None:
+        """Sets or updates the plugin type.
+
+        Args:
+            plugin_type: Target plugin type (GLOBAL or HOST).
+
+        Raises:
+            exceptions.InvalidArgumentError: If plugin_type is unrecognized, or if
+                setting to HOST without a valid host_name.
+        """
+        if plugin_type not in (GLOBAL, HOST):
+            raise exceptions.InvalidArgumentError(f"Invalid plugin type: {plugin_type}")
+        if plugin_type == HOST and not self.host_name:
+            raise exceptions.InvalidArgumentError(
+                f"Cannot set plugin '{self.name}' to HOST type without a valid 'host_name'."
+            )
+        self.plugin_type = plugin_type
+
+
+
     def get_operating_mode(self) -> int:
         """Returns the current operating lifecycle mode of the plugin.
 
@@ -191,6 +331,127 @@ class SANT_Plugin:
                 f"Invalid operating mode: {operating_mode} for plugin {self.name}:{self.version}"
             )
 
+    def get_scope_dir(self) -> str:
+        """Returns the subdirectory name based on plugin type ('global' or host name).
+
+        Returns:
+            'global' if plugin_type is GLOBAL; otherwise host_name.
+        """
+        if self.plugin_type == GLOBAL:
+            return "global"
+        return self.host_name
+
+    def get_checkpoint_dir(self) -> str:
+        """Returns the directory path for storing plugin checkpoints.
+
+        Pattern: <self.kb_path>/<plug_name>/<'global' or host>
+
+        Returns:
+            Directory path string.
+        """
+        return os.path.join(self.kb_path, self.plug_name, self.get_scope_dir())
+
+    def get_checkpoint_path(self) -> str:
+        """Returns the full filesystem path for the plugin checkpoint file.
+
+        Pattern: <self.kb_path>/<plug_name>/<'global' or host>/model_<version>.ckpt
+
+        Returns:
+            Filesystem path string.
+        """
+        return os.path.join(self.get_checkpoint_dir(), f"model_{self.version}.ckpt")
+
+    def save_checkpoint(self, path: Optional[str] = None) -> str:
+        """Serializes and saves the plugin's state to disk.
+
+        Args:
+            path: Optional custom filesystem path override. If None, saves to
+                standard checkpoint path:
+                `<self.kb_path>/<plug_name>/<'global' or host>/model_<version>.ckpt`.
+
+        Returns:
+            The filepath where the checkpoint was written.
+        """
+        target_path = path or self.get_checkpoint_path()
+        target_dir = os.path.dirname(target_path)
+        if target_dir:
+            os.makedirs(target_dir, exist_ok=True)
+        with open(target_path, "wb") as f:
+            pickle.dump(self, f)
+        return target_path
+
+    def _load_checkpoint_impl(self, path: Optional[str] = None) -> Any:
+        """Loads and restores plugin state from a serialized checkpoint on an instance.
+
+        Args:
+            path: Optional filesystem path override. If omitted, defaults to standard
+                checkpoint path:
+                `<self.kb_path>/<plug_name>/<'global' or host>/model_<version>.ckpt`.
+
+        Returns:
+            The plugin instance with loaded state.
+
+        Raises:
+            exceptions.FileNotFoundError: If checkpoint file does not exist.
+        """
+        target_path = path or self.get_checkpoint_path()
+        if not os.path.exists(target_path):
+            # Fallback for HOST plugins if host_name was specified but file is under literal 'host'
+            if path is None and self.plugin_type == HOST and self.host_name:
+                fallback = os.path.join(
+                    self.kb_path,
+                    self.plug_name,
+                    "host",
+                    f"model_{self.version}.ckpt",
+                )
+                if os.path.exists(fallback):
+                    target_path = fallback
+
+        if not os.path.exists(target_path):
+            raise exceptions.FileNotFoundError(f"Checkpoint file not found: {target_path}")
+
+        with open(target_path, "rb") as f:
+            loaded = pickle.load(f)
+
+        if isinstance(loaded, SANT_Plugin):
+            self.__dict__.update(loaded.__dict__)
+            return self
+        elif isinstance(loaded, dict):
+            self.__dict__.update(loaded)
+            return self
+        return loaded
+
+    @classmethod
+    def load_from_checkpoint(cls, path: str) -> "SANT_Plugin":
+        """Loads and returns a new plugin instance from a checkpoint file.
+
+        Args:
+            path: Path to the checkpoint file.
+
+        Returns:
+            Deserialized SANT_Plugin instance.
+
+        Raises:
+            exceptions.FileNotFoundError: If checkpoint file does not exist.
+        """
+        if not os.path.exists(path):
+            raise exceptions.FileNotFoundError(f"Checkpoint file not found: {path}")
+        with open(path, "rb") as f:
+            loaded = pickle.load(f)
+        return loaded
+
+    # Hybrid descriptor for load_checkpoint supporting instance and classmethod calls
+    load_checkpoint = _CheckpointLoaderDescriptor(_load_checkpoint_impl)
+
+    # Aliases for serialization/deserialization methods
+    serialize = save_checkpoint
+    write_checkpoint = save_checkpoint
+    save = save_checkpoint
+
+    deserialize = load_checkpoint
+    read_checkpoint = load_checkpoint
+    load = load_checkpoint
+
     def ingest_batch(self, batch: Any) -> Any:
         """Ingests a telemetry batch and returns anomaly detection response(s).
 
@@ -208,3 +469,4 @@ class SANT_Plugin:
         raise NotImplementedError(
             f"Plugin {self.name} must implement the ingest_batch method."
         )
+

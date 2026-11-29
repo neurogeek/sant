@@ -37,6 +37,7 @@ import numpy as np
 import pandas as pd
 from river import anomaly
 
+from santlib import exceptions
 from santlib.welford import MultivariateWelfordNormalizer
 from santlib.plugins import plugin_base
 from santlib.plugins.plugin_base import SANT_Plugin, SANT_Plugin_Resp
@@ -46,6 +47,7 @@ SANT_MODULE_NAME = 'Compute Anomaly Detector'
 SANT_MODULE_VERSION = 1.0
 SANT_MODULE_RESPONSES = plugin_base.SINGLE_RESPONSE
 SANT_CLIENT_FIELDS = ['timestamp', 'cpu', 'memory']
+SANT_PLUGIN_TYPE = plugin_base.HOST
 
 # This plug-in depends on data on an aggregation window of 60 1-second telemetry
 # readings per minute batch.
@@ -168,6 +170,7 @@ class ComputeAnomalyDetector(SANT_Plugin):
     def __init__(
         self,
         feature_names: list[str],
+        host_name: str,
         n_trees: int = 50,
         height: int = 8,
         window_size: int = 1440,
@@ -178,13 +181,23 @@ class ComputeAnomalyDetector(SANT_Plugin):
 
         Args:
             feature_names: List of feature names extracted by ComputeBatchFeatureExtractor.
+            host_name: Required identifier of the host machine being monitored.
             n_trees: Number of random half-space trees in the ensemble (default: 50).
             height: Maximum tree depth (default: 8, yields 2^8 = 256 leaves per tree).
             window_size: Observation window for sliding reference mass (default: 1440 = 24h).
             threshold_percentile: Percentile of baseline scores used as alert threshold (default: 98.0).
             seed: Random seed for reproducible tree construction.
         """
-        super().__init__(SANT_MODULE_NAME, SANT_CLIENT_FIELDS, SANT_MODULE_VERSION)
+        if not host_name:
+            raise exceptions.InvalidArgumentError(
+                "ComputeAnomalyDetector is a HOST-type plugin and requires a valid host_name."
+            )
+        super().__init__(
+            SANT_MODULE_NAME,
+            SANT_CLIENT_FIELDS,
+            SANT_MODULE_VERSION,
+            host_name=host_name,
+        )
 
         self.feature_names = feature_names
         self.window_size = window_size
@@ -216,8 +229,8 @@ class ComputeAnomalyDetector(SANT_Plugin):
 
     def set_operating_mode(self, operating_mode: int):
         """Sets operating mode on the detector."""
-        if operating_mode in [plugin_base.LEARNING, plugin_base.DETECTING]:
-            self.mode = operating_mode
+        super().set_operating_mode(operating_mode)
+        self.mode = operating_mode
 
     def lock_for_detection(self):
         """Freezes learned tree mass and anomaly score threshold.
@@ -232,6 +245,7 @@ class ComputeAnomalyDetector(SANT_Plugin):
         self.locked_threshold = float(np.percentile(self.learning_scores, self.threshold_percentile))
         self.learning_scores.clear()
         self.consecutive_anomalies = 0
+        self.set_operating_mode(plugin_base.DETECTING)
         self.mode = plugin_base.DETECTING
 
     def ingest_batch(self, x_raw: dict, persist_batches: int = 2) -> SANT_Plugin_Resp:

@@ -15,6 +15,8 @@ This test module validates:
    * Rejection of invalid or incomplete event batches with InvalidArgumentError.
 """
 
+import os
+import tempfile
 import unittest
 from datetime import datetime
 
@@ -78,7 +80,7 @@ class TestProcessAllowlist(unittest.TestCase):
         training_batches = simulator.generate_process_allowlist_batches()
         self.assertEqual(len(training_batches), 7 * 1440)
 
-        detector = process_allowlist.ProcessAllowlistDetector()
+        detector = process_allowlist.ProcessAllowlistDetector(host_name="test-sim-host")
         self.assertEqual(detector.get_operating_mode(), plugin_base.LEARNING)
 
         # Stream training batches through LEARNING mode.
@@ -128,12 +130,70 @@ class TestProcessAllowlist(unittest.TestCase):
 
     def test_process_allowlist_missing_fields_validation(self):
         """Verifies that batches missing required schema fields raise InvalidArgumentError."""
-        detector = process_allowlist.ProcessAllowlistDetector()
+        detector = process_allowlist.ProcessAllowlistDetector(host_name="test-validator-host")
         # Fail this batch because it is malformed (e.g. doesn't contain 'process_list').
         invalid_batch = [{"timestamp": datetime.now()}]
 
         with self.assertRaises(exceptions.InvalidArgumentError):
             detector.ingest_batch(invalid_batch)
+
+    def test_process_allowlist_metadata_and_host_scope(self):
+        """Validates plugin type metadata and host-specific path generation."""
+        self.assertEqual(process_allowlist.SANT_PLUGIN_TYPE, plugin_base.HOST)
+
+        # Explicit host name
+        detector = process_allowlist.ProcessAllowlistDetector(host_name="app-server-01")
+        self.assertEqual(detector.get_host_name(), "app-server-01")
+        self.assertEqual(detector.plugin_type, plugin_base.HOST)
+        self.assertEqual(detector.get_scope_dir(), "app-server-01")
+        expected_path = os.path.join(
+            detector.kb_path, "process_allowlist_detector", "app-server-01", "model_1.0.ckpt"
+        )
+        self.assertEqual(detector.get_checkpoint_path(), expected_path)
+
+        # Host plugin requires a valid host_name
+        with self.assertRaises(exceptions.InvalidArgumentError):
+            process_allowlist.ProcessAllowlistDetector(host_name="")
+        with self.assertRaises(TypeError):
+            process_allowlist.ProcessAllowlistDetector()  # missing argument
+
+    def test_process_allowlist_checkpoint_save_and_load(self):
+        """Validates serialization and deserialization of ProcessAllowlistDetector state."""
+        with tempfile.TemporaryDirectory() as temp_dir:
+            detector = process_allowlist.ProcessAllowlistDetector(host_name="node-42")
+            detector.kb_path = temp_dir
+
+            # Learn processes
+            batch = [{"timestamp": datetime(2026, 11, 29, 14, 0), "process_list": ["sshd", "postgres"]}]
+            detector.ingest_batch(batch)
+            detector.lock_for_detection()
+            self.assertEqual(detector.get_operating_mode(), plugin_base.DETECTING)
+
+            # Save checkpoint
+            saved_path = detector.save_checkpoint()
+            expected_path = os.path.join(temp_dir, "process_allowlist_detector", "node-42", "model_1.0.ckpt")
+            self.assertEqual(saved_path, expected_path)
+            self.assertTrue(os.path.exists(saved_path))
+
+            # Restore into a fresh instance
+            fresh = process_allowlist.ProcessAllowlistDetector(host_name="node-42")
+            fresh.kb_path = temp_dir
+            self.assertEqual(len(fresh.single_process_stats), 0)
+            self.assertEqual(fresh.get_operating_mode(), plugin_base.LEARNING)
+
+            fresh.load_checkpoint()
+            self.assertEqual(fresh.get_operating_mode(), plugin_base.DETECTING)
+            self.assertIn("sshd", fresh.single_process_stats)
+            self.assertIn("postgres", fresh.single_process_stats)
+
+            # Ingest known process -> no alerts
+            known_resp = fresh.ingest_batch([{"timestamp": datetime(2026, 11, 29, 14, 0), "process_list": ["sshd"]}])
+            self.assertFalse(known_resp[0].alert)
+
+            # Ingest unknown process -> allowlist violation alert
+            unseen_resp = fresh.ingest_batch([{"timestamp": datetime(2026, 11, 29, 14, 0), "process_list": ["malware"]}])
+            self.assertTrue(unseen_resp[0].alert)
+            self.assertEqual(unseen_resp[0].culprit, "malware")
 
 
 if __name__ == "__main__":

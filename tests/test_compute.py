@@ -18,11 +18,98 @@ using ClientBatchSimulator:
   verifying root cause attribution and alert debouncing.
 """
 
+import os
+import tempfile
+import unittest
+
 import pandas as pd
 from sklearn.metrics import classification_report
 
 from tests import client_simulator as sim
+from santlib import exceptions
 from santlib.plugins import compute
+from santlib.plugins import plugin_base
+
+
+class TestComputeAnomalyDetector(unittest.TestCase):
+    """Unit and integration tests for Compute Anomaly Detector metadata, paths, and serialization."""
+
+    def test_compute_metadata_and_host_scope(self):
+        """Validates plugin type metadata and host-specific path generation."""
+        self.assertEqual(compute.SANT_MODULE_NAME, "Compute Anomaly Detector")
+        self.assertEqual(compute.SANT_MODULE_VERSION, 1.0)
+        self.assertEqual(compute.SANT_PLUGIN_TYPE, plugin_base.HOST)
+
+        # Host-specific path.
+        detector = compute.ComputeAnomalyDetector(
+            feature_names=["cpu_mean", "ram_mean"],
+            host_name="worker-node-7",
+        )
+        self.assertEqual(detector.get_host_name(), "worker-node-7")
+        self.assertEqual(detector.plugin_type, plugin_base.HOST)
+        self.assertEqual(detector.get_scope_dir(), "worker-node-7")
+        expected_path = os.path.join(
+            detector.kb_path, "compute_anomaly_detector", "worker-node-7", "model_1.0.ckpt"
+        )
+        self.assertEqual(detector.get_checkpoint_path(), expected_path)
+
+        # Host plugin requires a valid host_name.
+        with self.assertRaises(exceptions.InvalidArgumentError):
+            compute.ComputeAnomalyDetector(
+                feature_names=["cpu_mean", "ram_mean"],
+                host_name="",
+            )
+        with self.assertRaises(TypeError):
+            compute.ComputeAnomalyDetector(
+                feature_names=["cpu_mean", "ram_mean"],
+            )
+
+    def test_compute_checkpoint_save_and_load(self):
+        """Validates state checkpointing and restoration for ComputeAnomalyDetector."""
+        with tempfile.TemporaryDirectory() as temp_dir:
+            feature_names = ["cpu_mean", "ram_mean"]
+            detector = compute.ComputeAnomalyDetector(
+                feature_names=feature_names,
+                host_name="compute-gpu-01",
+                window_size=5,
+            )
+            detector.kb_path = temp_dir
+
+            # Feed enough observations to warm up and lock.
+            for i in range(70):
+                detector.ingest_batch({"cpu_mean": 10.0 + (i % 5), "ram_mean": 20.0 + (i % 5)})
+
+            self.assertTrue(detector.warmed_up)
+            detector.lock_for_detection()
+            self.assertEqual(detector.get_operating_mode(), plugin_base.DETECTING)
+            orig_threshold = detector.locked_threshold
+
+            # Save checkpoint
+            saved_path = detector.save_checkpoint()
+            expected_path = os.path.join(
+                temp_dir, "compute_anomaly_detector", "compute-gpu-01", "model_1.0.ckpt"
+            )
+            self.assertEqual(saved_path, expected_path)
+            self.assertTrue(os.path.exists(saved_path))
+
+            # Restore into fresh instance.
+            fresh = compute.ComputeAnomalyDetector(
+                feature_names=feature_names,
+                host_name="compute-gpu-01",
+                window_size=5,
+            )
+            fresh.kb_path = temp_dir
+            self.assertFalse(fresh.warmed_up)
+            self.assertEqual(fresh.get_operating_mode(), plugin_base.LEARNING)
+
+            fresh.load_checkpoint()
+            self.assertTrue(fresh.warmed_up)
+            self.assertEqual(fresh.get_operating_mode(), plugin_base.DETECTING)
+            self.assertEqual(fresh.locked_threshold, orig_threshold)
+
+            # Score normal batch -> no alert.
+            normal_resp = fresh.ingest_batch({"cpu_mean": 12.0, "ram_mean": 21.0})
+            self.assertEqual(normal_resp.status, plugin_base.DETECTING)
 
 
 def test_end_to_end_compute_plugin():
@@ -49,6 +136,7 @@ def test_end_to_end_compute_plugin():
     extractor = compute.ComputeBatchFeatureExtractor()
     detector = compute.ComputeAnomalyDetector(
         feature_names=extractor.FEATURE_NAMES,
+        host_name="simulation-host",
         n_trees=50,
         height=8,
         # 1-day window.
@@ -95,3 +183,4 @@ def test_end_to_end_compute_plugin():
 
 if __name__ == "__main__":
     test_end_to_end_compute_plugin()
+    unittest.main()

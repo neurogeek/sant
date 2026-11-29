@@ -32,6 +32,7 @@ class TestOSAllowlistDetector(unittest.TestCase):
         self.assertEqual(os_allowlist.SANT_MODULE_VERSION, 1.0)
         self.assertEqual(os_allowlist.SANT_CLIENT_FIELDS, ["os"])
         self.assertEqual(os_allowlist.SANT_MODULE_RESPONSES, plugin_base.SINGLE_RESPONSE)
+        self.assertEqual(os_allowlist.SANT_PLUGIN_TYPE, plugin_base.GLOBAL)
         self.assertEqual(os_allowlist.ALERT_THRESHOLD, 1.0)
 
     def test_default_kb_allowlist_loading(self):
@@ -199,6 +200,41 @@ class TestOSAllowlistDetector(unittest.TestCase):
 
         with self.assertRaises(exceptions.InvalidArgumentError):
             detector.ingest_batch([])
+
+    def test_global_scope_and_checkpoint_paths(self):
+        """Validates that OSAllowlistDetector is always GLOBAL and uses 'global' scope."""
+        detector = os_allowlist.OSAllowlistDetector(
+            allowlist_file_path=self.custom_file,
+            host_name="worker-host-01",  # Provided host_name must be ignored for scope
+        )
+        self.assertEqual(detector.plugin_type, plugin_base.GLOBAL)
+        self.assertEqual(detector.get_scope_dir(), "global")
+        expected_path = os.path.join(
+            detector.kb_path, "os_allowlist_detector", "global", "model_1.0.ckpt"
+        )
+        self.assertEqual(detector.get_checkpoint_path(), expected_path)
+
+    def test_os_allowlist_checkpoint_save_and_load(self):
+        """Validates serialization and deserialization of OSAllowlistDetector state."""
+        detector = os_allowlist.OSAllowlistDetector(allowlist_file_path=self.custom_file)
+        detector.kb_path = self.temp_dir.name
+
+        # Save checkpoint
+        saved_path = detector.save_checkpoint()
+        expected_path = os.path.join(self.temp_dir.name, "os_allowlist_detector", "global", "model_1.0.ckpt")
+        self.assertEqual(saved_path, expected_path)
+        self.assertTrue(os.path.exists(saved_path))
+
+        # Restore into new instance and verify allowlist is populated
+        fresh_detector = os_allowlist.OSAllowlistDetector(allowlist_file_path=self.custom_file)
+        fresh_detector.kb_path = self.temp_dir.name
+        fresh_detector.allowlist.clear()
+        self.assertEqual(len(fresh_detector.allowlist), 0)
+
+        fresh_detector.load_checkpoint()
+        self.assertEqual(len(fresh_detector.allowlist), 3)
+        self.assertTrue(fresh_detector.is_os_allowed("Darwin", "24.1.0", "arm64"))
+        self.assertTrue(fresh_detector.is_os_allowed("Linux", "6.6.0", "x86_64"))
 
 
 if __name__ == "__main__":

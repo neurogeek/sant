@@ -14,6 +14,8 @@ This test suite validates the core abstractions and contracts defined in `plugin
    - Confirms abstract `ingest_batch()` raises `NotImplementedError` when called on the base class.
 """
 
+import os
+import tempfile
 import unittest
 
 from santlib import exceptions
@@ -49,6 +51,26 @@ class TestPluginBase(unittest.TestCase):
             msg="Unrecognized operating mode must raise InvalidArgumentError.",
         ):
             plugin_base.operating_mode_to_string(99)
+
+    def test_plugin_type_metadata_and_helper(self):
+        """Validates plugin type constants (GLOBAL, HOST) and conversion helper.
+
+        Verifies that:
+        - GLOBAL equals 0.
+        - HOST equals 1.
+        - plugin_type_to_string returns correct string for both int and str inputs.
+        - Invalid plugin type raises exceptions.InvalidArgumentError.
+        """
+        self.assertEqual(plugin_base.GLOBAL, 0)
+        self.assertEqual(plugin_base.HOST, 1)
+
+        self.assertEqual(plugin_base.plugin_type_to_string(plugin_base.GLOBAL), "GLOBAL")
+        self.assertEqual(plugin_base.plugin_type_to_string(plugin_base.HOST), "HOST")
+        self.assertEqual(plugin_base.plugin_type_to_string("GLOBAL"), "GLOBAL")
+        self.assertEqual(plugin_base.plugin_type_to_string("host"), "HOST")
+
+        with self.assertRaises(exceptions.InvalidArgumentError):
+            plugin_base.plugin_type_to_string(99)
 
     def test_plugin_resp_defaults_and_serialization(self):
         """Validates default attribute values and dictionary serialization of SANT_Plugin_Resp.
@@ -86,54 +108,191 @@ class TestPluginBase(unittest.TestCase):
         """Validates metadata accessors, lifecycle transitions, and abstract contracts of SANT_Plugin.
 
         Verifies that:
-        * Name, fields, and version metadata are preserved and accessible via getters.
+        * Name, fields, version, host_name, and plugin_type metadata are preserved and accessible.
         * Initial operating mode is always LEARNING.
         * Mode transitions via `set_operating_mode()` correctly update the internal state.
         * Unsupported modes raise `exceptions.InvalidArgumentError`.
         * Calling `ingest_batch()` directly on the base class raises `NotImplementedError`.
         """
-        # Instantiate the base plugin with sample metadata.
         plugin_name = "TestComputeDetector"
         required_fields = ["timestamp", "cpu", "memory"]
         plugin_version = 1.0
 
+        # Instantiate with host_name and default HOST plugin_type
         plugin = plugin_base.SANT_Plugin(
             name=plugin_name,
             fields=required_fields,
             version=plugin_version,
+            host_name="web-server-01",
         )
 
         # Validate metadata accessors.
-        self.assertEqual(plugin.get_name(), plugin_name, "Plugin name getter mismatch.")
-        self.assertEqual(plugin.get_fields(), required_fields, "Required fields getter mismatch.")
-        self.assertEqual(plugin.get_version(), plugin_version, "Plugin version getter mismatch.")
-        self.assertEqual(
-            plugin.get_operating_mode(),
-            plugin_base.LEARNING,
-            "Initial operating mode must be LEARNING.",
-        )
+        self.assertEqual(plugin.get_name(), plugin_name)
+        self.assertEqual(plugin.get_fields(), required_fields)
+        self.assertEqual(plugin.get_version(), plugin_version)
+        self.assertEqual(plugin.get_host_name(), "web-server-01")
+        self.assertEqual(plugin.plugin_type, plugin_base.HOST)
+        self.assertEqual(plugin.get_plugin_type(), plugin_base.HOST)
+        self.assertEqual(plugin.get_operating_mode(), plugin_base.LEARNING)
+
+        # Update host_name and plugin_type
+        plugin.set_host_name("db-server-02")
+        self.assertEqual(plugin.get_host_name(), "db-server-02")
+        plugin.set_plugin_type(plugin_base.GLOBAL)
+        self.assertEqual(plugin.get_plugin_type(), plugin_base.GLOBAL)
+        self.assertEqual(plugin.plugin_type, plugin_base.GLOBAL)
+
+        # Invalid plugin_type raises InvalidArgumentError
+        with self.assertRaises(exceptions.InvalidArgumentError):
+            plugin.set_plugin_type(999)
+
+        # Updating host_name to empty on HOST plugin raises InvalidArgumentError
+        plugin.set_plugin_type(plugin_base.HOST)
+        with self.assertRaises(exceptions.InvalidArgumentError):
+            plugin.set_host_name("")
+
+        # Instantiating HOST plugin without host_name raises InvalidArgumentError
+        with self.assertRaises(exceptions.InvalidArgumentError):
+            plugin_base.SANT_Plugin(
+                name="HostDetectorNoHost",
+                fields=["cpu"],
+                version=1.0,
+                host_name=None,
+                plugin_type=plugin_base.HOST,
+            )
 
         # Test valid lifecycle transition to DETECTING mode.
         plugin.set_operating_mode(plugin_base.DETECTING)
-        self.assertEqual(
-            plugin.get_operating_mode(),
-            plugin_base.DETECTING,
-            "Operating mode should be updated to DETECTING.",
-        )
+        self.assertEqual(plugin.get_operating_mode(), plugin_base.DETECTING)
 
         # Test invalid mode transition raises InvalidArgumentError.
-        with self.assertRaises(
-            exceptions.InvalidArgumentError,
-            msg="Invalid operating mode integer must raise InvalidArgumentError.",
-        ):
+        with self.assertRaises(exceptions.InvalidArgumentError):
             plugin.set_operating_mode(999)
 
         # Verify abstract method enforcement on base class.
-        with self.assertRaises(
-            NotImplementedError,
-            msg="Base class ingest_batch must raise NotImplementedError until overridden.",
-        ):
+        with self.assertRaises(NotImplementedError):
             plugin.ingest_batch({})
+
+    def test_checkpoint_paths_and_directory_structure(self):
+        """Validates checkpoint path generation for both HOST and GLOBAL plugins.
+
+        Directory pattern: <self.kb_path>/<plug_name>/<'global' or host>/model_<version>.ckpt
+        """
+        # 1. Host plugin with explicit host_name
+        host_plugin = plugin_base.SANT_Plugin(
+            name="Compute Anomaly Detector",
+            fields=["cpu"],
+            version=1.0,
+            host_name="agent-node-01",
+            plugin_type=plugin_base.HOST,
+        )
+        self.assertEqual(host_plugin.plug_name, "compute_anomaly_detector")
+        self.assertEqual(host_plugin.get_scope_dir(), "agent-node-01")
+        expected_host_path = os.path.join(
+            host_plugin.kb_path, "compute_anomaly_detector", "agent-node-01", "model_1.0.ckpt"
+        )
+        self.assertEqual(host_plugin.get_checkpoint_path(), expected_host_path)
+
+        # 2. Host plugin without host_name must raise InvalidArgumentError
+        with self.assertRaises(exceptions.InvalidArgumentError):
+            plugin_base.SANT_Plugin(
+                name="Process Allowlist Detector",
+                fields=["process_list"],
+                version="2.0",
+                host_name=None,
+                plugin_type=plugin_base.HOST,
+            )
+
+        # 3. Global plugin (always 'global' scope, host_name optional)
+        global_plugin_no_host = plugin_base.SANT_Plugin(
+            name="OS Allowlist Detector",
+            fields=["os"],
+            version=1.0,
+            host_name=None,
+            plugin_type=plugin_base.GLOBAL,
+        )
+        self.assertEqual(global_plugin_no_host.get_scope_dir(), "global")
+        expected_global_no_host = os.path.join(
+            global_plugin_no_host.kb_path, "os_allowlist_detector", "global", "model_1.0.ckpt"
+        )
+        self.assertEqual(global_plugin_no_host.get_checkpoint_path(), expected_global_no_host)
+
+        # 3. Global plugin (always 'global' scope)
+        global_plugin = plugin_base.SANT_Plugin(
+            name="OS Allowlist Detector",
+            fields=["os"],
+            version=1.5,
+            host_name="ignored-node",
+            plugin_type=plugin_base.GLOBAL,
+        )
+        self.assertEqual(global_plugin.get_scope_dir(), "global")
+        expected_global_path = os.path.join(
+            global_plugin.kb_path, "os_allowlist_detector", "global", "model_1.5.ckpt"
+        )
+        self.assertEqual(global_plugin.get_checkpoint_path(), expected_global_path)
+
+    def test_checkpoint_save_and_load(self):
+        """Validates serialization to and deserialization from disk checkpoints."""
+        with tempfile.TemporaryDirectory() as temp_dir:
+            plugin = plugin_base.SANT_Plugin(
+                name="Custom Detector",
+                fields=["field1"],
+                version=1.0,
+                host_name="host-abc",
+                plugin_type=plugin_base.HOST,
+            )
+            plugin.kb_path = temp_dir
+            plugin.set_operating_mode(plugin_base.DETECTING)
+            plugin.custom_state = {"learned_count": 42}
+
+            # Save checkpoint
+            saved_path = plugin.save_checkpoint()
+            self.assertTrue(os.path.exists(saved_path))
+            expected_path = os.path.join(temp_dir, "custom_detector", "host-abc", "model_1.0.ckpt")
+            self.assertEqual(saved_path, expected_path)
+
+            # Test loading into a new instance
+            fresh_plugin = plugin_base.SANT_Plugin(
+                name="Custom Detector",
+                fields=["field1"],
+                version=1.0,
+                host_name="host-abc",
+                plugin_type=plugin_base.HOST,
+            )
+            fresh_plugin.kb_path = temp_dir
+            self.assertEqual(fresh_plugin.get_operating_mode(), plugin_base.LEARNING)
+
+            # Restore from checkpoint
+            restored = fresh_plugin.load_checkpoint()
+            self.assertEqual(restored.get_operating_mode(), plugin_base.DETECTING)
+            self.assertEqual(getattr(restored, "custom_state", None), {"learned_count": 42})
+
+            # Test classmethod load
+            loaded_via_cls = plugin_base.SANT_Plugin.load_checkpoint(saved_path)
+            self.assertEqual(loaded_via_cls.get_operating_mode(), plugin_base.DETECTING)
+            self.assertEqual(getattr(loaded_via_cls, "custom_state", None), {"learned_count": 42})
+
+            # Test aliases (serialize, write_checkpoint, save, deserialize, read_checkpoint, load)
+            alt_path = os.path.join(temp_dir, "alt_model.ckpt")
+            written_path = plugin.serialize(alt_path)
+            self.assertEqual(written_path, alt_path)
+            self.assertTrue(os.path.exists(alt_path))
+
+            plugin_loaded_alt = plugin_base.SANT_Plugin.load_from_checkpoint(alt_path)
+            self.assertEqual(getattr(plugin_loaded_alt, "custom_state", None), {"learned_count": 42})
+
+    def test_checkpoint_missing_file_raises_filenotfound(self):
+        """Validates that loading a nonexistent checkpoint raises FileNotFoundError."""
+        with tempfile.TemporaryDirectory() as temp_dir:
+            plugin = plugin_base.SANT_Plugin(
+                name="Missing Detector",
+                fields=["x"],
+                version=1.0,
+                host_name="node1",
+            )
+            plugin.kb_path = temp_dir
+            with self.assertRaises(exceptions.FileNotFoundError):
+                plugin.load_checkpoint()
 
 
 if __name__ == "__main__":
