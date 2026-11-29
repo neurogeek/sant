@@ -10,7 +10,7 @@ from santlib.config import server_config
 
 DEFAULT_KB_PATH='config/KB'
 
-LOG_ERROR = lambda x: sys.write.stderr(str(x) + '\n')
+LOG_ERROR = lambda x: sys.stderr.write(str(x) + '\n')
 
 class SANT_Server:
     def __init__(self):
@@ -24,13 +24,14 @@ class SANT_Server:
         self.initialized = True
 
     def prepare_plugins(self):
-        plugins = getattr(server_config, 'SANT_PLUGINS', [])
+        plugins = getattr(self.config, 'SANT_PLUGINS', getattr(server_config, 'SANT_PLUGINS', []))
         if plugins:
             for plugin in plugins:
                 if not all([getattr(plugin, 'SANT_MODULE_NAME', None),
                             getattr(plugin, 'SANT_MODULE_VERSION', None),
                             getattr(plugin, 'SANT_MODULE_RESPONSES', None) is not None,
-                            getattr(plugin, 'SANT_CLIENT_FIELDS', None)]):
+                            getattr(plugin, 'SANT_CLIENT_FIELDS', None),
+                            getattr(plugin, 'SANT_PLUGIN_TYPE', None) is not None]):
                     raise exceptions.InvalidPluginError(f'Plugin {getattr(plugin, "__name__", plugin)} is invalid.')
                 self.plugins_version[plugin.SANT_MODULE_NAME] = plugin.SANT_MODULE_VERSION
                 print(f'Loaded plugin {plugin.SANT_MODULE_NAME}: {plugin.SANT_MODULE_VERSION}')
@@ -38,13 +39,19 @@ class SANT_Server:
 
     def prepare_server_kb(self):
         # Prepare KB dir path, if it doesn't exist.
-        if 'knowledge_base_dir_path' not in self.config:
+        if isinstance(self.config, dict):
+            has_kb = 'knowledge_base_dir_path' in self.config or 'KNOWLEDGE_BASE_DIR_PATH' in self.config
+            kb_path = self.config.get('knowledge_base_dir_path', self.config.get('KNOWLEDGE_BASE_DIR_PATH', DEFAULT_KB_PATH))
+        else:
+            has_kb = hasattr(self.config, 'knowledge_base_dir_path') or hasattr(self.config, 'KNOWLEDGE_BASE_DIR_PATH')
+            kb_path = getattr(self.config, 'knowledge_base_dir_path', getattr(self.config, 'KNOWLEDGE_BASE_DIR_PATH', DEFAULT_KB_PATH))
+
+        if not has_kb:
             LOG_ERROR('knowledge_base_dir_path not found in server.cfg,'
                     ' using default path: ./config/KB')
-        kb_path = self.config.get('knowledge_base_dir_path', DEFAULT_KB_PATH)
         if not os.path.exists(kb_path):
             try:
-                os.mkdir(kb_path)
+                os.makedirs(kb_path, exist_ok=True)
             except Exception as e:
                 raise exceptions.InvalidArgumentError(f'Cannot create KB dir {kb_path}, Exception {e}')
     

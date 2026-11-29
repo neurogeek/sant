@@ -141,26 +141,6 @@ class SANT_Plugin_Resp:
         }
 
 
-class _CheckpointLoaderDescriptor:
-    """Descriptor enabling checkpoint loading on both instances and classes."""
-
-    def __init__(self, func: Any):
-        self.func = func
-        self.__doc__ = getattr(func, "__doc__", None)
-
-    def __get__(self, instance: Any, owner: Any) -> Any:
-        if instance is None:
-            def _cls_loader(path: str) -> Any:
-                return owner.load_from_checkpoint(path)
-            _cls_loader.__doc__ = self.__doc__
-            return _cls_loader
-
-        def _inst_loader(path: Optional[str] = None) -> Any:
-            return self.func(instance, path)
-        _inst_loader.__doc__ = self.__doc__
-        return _inst_loader
-
-
 class SANT_Plugin:
     """Base class for all SANT server-side anomaly detection plugins.
 
@@ -351,6 +331,7 @@ class SANT_Plugin:
         """
         return os.path.join(self.kb_path, self.plug_name, self.get_scope_dir())
 
+
     def get_checkpoint_path(self) -> str:
         """Returns the full filesystem path for the plugin checkpoint file.
 
@@ -380,8 +361,8 @@ class SANT_Plugin:
             pickle.dump(self, f)
         return target_path
 
-    def _load_checkpoint_impl(self, path: Optional[str] = None) -> Any:
-        """Loads and restores plugin state from a serialized checkpoint on an instance.
+    def load_checkpoint(self, path: Optional[str] = None) -> "SANT_Plugin":
+        """Loads and restores plugin state from a serialized checkpoint on disk.
 
         Args:
             path: Optional filesystem path override. If omitted, defaults to standard
@@ -396,18 +377,6 @@ class SANT_Plugin:
         """
         target_path = path or self.get_checkpoint_path()
         if not os.path.exists(target_path):
-            # Fallback for HOST plugins if host_name was specified but file is under literal 'host'
-            if path is None and self.plugin_type == HOST and self.host_name:
-                fallback = os.path.join(
-                    self.kb_path,
-                    self.plug_name,
-                    "host",
-                    f"model_{self.version}.ckpt",
-                )
-                if os.path.exists(fallback):
-                    target_path = fallback
-
-        if not os.path.exists(target_path):
             raise exceptions.FileNotFoundError(f"Checkpoint file not found: {target_path}")
 
         with open(target_path, "rb") as f:
@@ -415,42 +384,9 @@ class SANT_Plugin:
 
         if isinstance(loaded, SANT_Plugin):
             self.__dict__.update(loaded.__dict__)
-            return self
         elif isinstance(loaded, dict):
             self.__dict__.update(loaded)
-            return self
-        return loaded
-
-    @classmethod
-    def load_from_checkpoint(cls, path: str) -> "SANT_Plugin":
-        """Loads and returns a new plugin instance from a checkpoint file.
-
-        Args:
-            path: Path to the checkpoint file.
-
-        Returns:
-            Deserialized SANT_Plugin instance.
-
-        Raises:
-            exceptions.FileNotFoundError: If checkpoint file does not exist.
-        """
-        if not os.path.exists(path):
-            raise exceptions.FileNotFoundError(f"Checkpoint file not found: {path}")
-        with open(path, "rb") as f:
-            loaded = pickle.load(f)
-        return loaded
-
-    # Hybrid descriptor for load_checkpoint supporting instance and classmethod calls
-    load_checkpoint = _CheckpointLoaderDescriptor(_load_checkpoint_impl)
-
-    # Aliases for serialization/deserialization methods
-    serialize = save_checkpoint
-    write_checkpoint = save_checkpoint
-    save = save_checkpoint
-
-    deserialize = load_checkpoint
-    read_checkpoint = load_checkpoint
-    load = load_checkpoint
+        return self
 
     def ingest_batch(self, batch: Any) -> Any:
         """Ingests a telemetry batch and returns anomaly detection response(s).

@@ -267,19 +267,23 @@ class TestPluginBase(unittest.TestCase):
             self.assertEqual(restored.get_operating_mode(), plugin_base.DETECTING)
             self.assertEqual(getattr(restored, "custom_state", None), {"learned_count": 42})
 
-            # Test classmethod load
-            loaded_via_cls = plugin_base.SANT_Plugin.load_checkpoint(saved_path)
-            self.assertEqual(loaded_via_cls.get_operating_mode(), plugin_base.DETECTING)
-            self.assertEqual(getattr(loaded_via_cls, "custom_state", None), {"learned_count": 42})
-
-            # Test aliases (serialize, write_checkpoint, save, deserialize, read_checkpoint, load)
+            # Test explicit path override for save and load
             alt_path = os.path.join(temp_dir, "alt_model.ckpt")
-            written_path = plugin.serialize(alt_path)
+            written_path = plugin.save_checkpoint(alt_path)
             self.assertEqual(written_path, alt_path)
             self.assertTrue(os.path.exists(alt_path))
 
-            plugin_loaded_alt = plugin_base.SANT_Plugin.load_from_checkpoint(alt_path)
-            self.assertEqual(getattr(plugin_loaded_alt, "custom_state", None), {"learned_count": 42})
+            fresh_plugin2 = plugin_base.SANT_Plugin(
+                name="Custom Detector",
+                fields=["field1"],
+                version=1.0,
+                host_name="host-abc",
+                plugin_type=plugin_base.HOST,
+            )
+            fresh_plugin2.kb_path = temp_dir
+            fresh_plugin2.load_checkpoint(alt_path)
+            self.assertEqual(fresh_plugin2.get_operating_mode(), plugin_base.DETECTING)
+            self.assertEqual(getattr(fresh_plugin2, "custom_state", None), {"learned_count": 42})
 
     def test_checkpoint_missing_file_raises_filenotfound(self):
         """Validates that loading a nonexistent checkpoint raises FileNotFoundError."""
