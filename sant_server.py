@@ -6,15 +6,20 @@ batch ingestion, and client request handling.
 """
 
 import asyncio
+import importlib
 import json
 import os
+import pickle
 import sys
+import types
 from typing import Any, Dict, List, Optional, Union
 
 from santlib import exceptions
 from santlib.config import server_config
 from santlib.plugins import plugin_base
 from santlib.utils import LOG_ERROR
+
+DEFAULT_KB_PATH = 'config/KB'
 
 
 class SANT_Server:
@@ -24,7 +29,8 @@ class SANT_Server:
         config: Server configuration module or dictionary.
         plugins_version: Mapping of plugin names to module versions.
         plugin_modules: List of loaded plugin modules.
-        plugins: List of instantiated SANT_Plugin detector instances.
+        global_plugins: List of loaded global plugin detector instances.
+        host_plugins: Mapping of host names to lists of loaded host-specific plugin instances.
         initialized: Boolean indicating whether initialize() has been executed.
         kb_path: Filesystem path to the Knowledge Base root directory.
     """
@@ -38,12 +44,38 @@ class SANT_Server:
         self.config: Any = config if config is not None else server_config
         self.plugins_version: Dict[str, Union[float, str]] = {}
         self.plugin_modules: List[Any] = []
-        self.plugins: List[plugin_base.SANT_Plugin] = []
+        self.global_plugins: List[plugin_base.SANT_Plugin] = []
+        self.host_plugins: Dict[str, List[plugin_base.SANT_Plugin]] = {}
         self.initialized: bool = False
-        try:
-            self.kb_path: str = self.config.KNOWLEDGE_BASE_DIR_PATH
-        except AttributeError:
-            raise exceptions.InvalidArgumentError(f'Server configuration MUST have KNOWLEDGE_BASE_DIR_PATH defined.')
+        self._kb_path: Optional[str] = None
+
+    @property
+    def kb_path(self) -> str:
+        """Resolves the current knowledge base directory path from configuration."""
+        if self._kb_path is not None:
+            return self._kb_path
+        if isinstance(self.config, dict):
+            return self.config.get(
+                'knowledge_base_dir_path',
+                self.config.get('KNOWLEDGE_BASE_DIR_PATH', getattr(server_config, 'KNOWLEDGE_BASE_DIR_PATH', DEFAULT_KB_PATH)),
+            )
+        return getattr(
+            self.config,
+            'knowledge_base_dir_path',
+            getattr(self.config, 'KNOWLEDGE_BASE_DIR_PATH', getattr(server_config, 'KNOWLEDGE_BASE_DIR_PATH', DEFAULT_KB_PATH)),
+        )
+
+    @kb_path.setter
+    def kb_path(self, value: str) -> None:
+        self._kb_path = value
+
+    @property
+    def plugins(self) -> List[plugin_base.SANT_Plugin]:
+        """Returns all loaded plugin instances across global and host scopes."""
+        all_plugins = list(self.global_plugins)
+        for host_plugins_list in self.host_plugins.values():
+            all_plugins.extend(host_plugins_list)
+        return all_plugins
 
     def initialize(self) -> None:
         """Prepares server knowledge base storage, loads plugins, and loads existing models."""
@@ -87,22 +119,23 @@ class SANT_Server:
                 self.plugin_modules.append(plugin)
 
                 # Register instantiated plugin instance if not already tracked.
-                if isinstance(plugin, plugin_base.SANT_Plugin) and plugin not in self.plugins:
-                    self.plugins.append(plugin)
+                if isinstance(plugin, plugin_base.SANT_Plugin):
+                    self.register_plugin(plugin)
 
                 print(f"Loaded plugin {name}: {version}")
 
     def prepare_server_kb(self) -> None:
         """Creates the server knowledge base directory path if it does not already exist."""
         # Prepare KB dir path, if it doesn't exist.
-        if not self.kb_path:
+        target_kb = self.kb_path
+        if not target_kb:
             LOG_ERROR('knowledge_base_dir_path not found in server.cfg,'
                     f' using default path: {server_config.KNOWLEDGE_BASE_DIR_PATH}')
-        if not os.path.exists(self.kb_path):
+        if not os.path.exists(target_kb):
             try:
-                os.makedirs(self.kb_path, exist_ok=True)
+                os.makedirs(target_kb, exist_ok=True)
             except Exception as e:
-                raise exceptions.InvalidArgumentError(f'Cannot create KB dir {self.kb_path}, Exception {e}')
+                raise exceptions.InvalidArgumentError(f'Cannot create KB dir {target_kb}, Exception {e}')
 
     def register_plugin(self, plugin: plugin_base.SANT_Plugin) -> None:
         """Registers an instantiated plugin instance with the server.
@@ -110,56 +143,116 @@ class SANT_Server:
         Args:
             plugin: An instantiated SANT_Plugin instance.
         """
-        if plugin not in self.plugins:
-            self.plugins.append(plugin)
+        if plugin.plugin_type == plugin_base.GLOBAL:
+            if plugin not in self.global_plugins:
+                self.global_plugins.append(plugin)
+        else:
+            host = plugin.host_name
+            if host:
+                if host not in self.host_plugins:
+                    self.host_plugins[host] = []
+                if plugin not in self.host_plugins[host]:
+                    self.host_plugins[host].append(plugin)
 
-    def load_existing_plugin_models(
-        self, plugins: Optional[List[plugin_base.SANT_Plugin]] = None
-    ) -> List[plugin_base.SANT_Plugin]:
-        """Loads serialized checkpoint models for instantiated plugins from KB storage.
+    def get_plugins_for_host(self, host: str) -> List[plugin_base.SANT_Plugin]:
+        """Returns all loaded plugins applicable to the specified host.
 
-        For each plugin, if a checkpoint exists in its KB directory, it is loaded.
-        If the current plugin version differs from the checkpoint version, the
-        checkpoint version is overridden with the current version and the plugin's
-        operating mode is reset to LEARNING.
+        Combines global plugins with host-specific plugins.
 
         Args:
-            plugins: Optional list of plugins to load models for. Defaults to self.plugins.
+            host: Hostname string.
 
         Returns:
-            List of plugins that had existing models loaded.
+            List of SANT_Plugin instances.
         """
-        target_plugins = self.plugins if plugins is None else plugins
-        loaded_plugins = []
-        for plugin in target_plugins:
-            # Sync plugin version with server config version before checking checkpoint.
-            if plugin.name in self.plugins_version:
-                plugin.version = self.plugins_version[plugin.name]
+        return self.global_plugins + self.host_plugins.get(host, [])
 
-            # Check if a checkpoint exists for this plugin matching its current version.
-            if plugin.has_checkpoint():
-                plugin.load_checkpoint()
-                loaded_plugins.append(plugin)
-        return loaded_plugins
+    def load_existing_plugin_models(self) -> None:
+        """Loads existing plugin checkpoints from the server knowledge base directory.
+
+        Iterates through all configured plugins in server_config:
+        1. Base folder for the plugin: <self.kb_path>/<plugin_name>.
+        2. If the plugin is GLOBAL:
+           - Verifies that model_<version>.ckpt exists under global/ matching live version.
+           - Loads the pickled plugin class and registers it in self.global_plugins.
+           - If other checkpoint versions exist, prints a warning.
+        3. If the plugin is HOST:
+           - Goes through all <self.kb_path>/<plugin_name>/<host> directories.
+           - For each host, loads model_<version>.ckpt matching live version.
+           - Stores the loaded instances in self.host_plugins[host].
+           - If other checkpoint versions exist, prints a warning.
+        """
+        self.global_plugins = []
+        self.host_plugins = {}
+
+        if not os.path.exists(self.kb_path):
+            return
+
+        for plugin_mod in self.plugin_modules:
+            name = getattr(plugin_mod, 'SANT_MODULE_NAME', getattr(plugin_mod, 'name', None))
+            live_version = getattr(plugin_mod, 'SANT_MODULE_VERSION', getattr(plugin_mod, 'version', None))
+            plugin_type = getattr(plugin_mod, 'SANT_PLUGIN_TYPE', getattr(plugin_mod, 'plugin_type', None))
+
+            if not name or live_version is None or plugin_type is None:
+                continue
+
+            plug_dir_name = name.lower().replace(" ", "_")
+            plugin_base_dir = os.path.join(self.kb_path, plug_dir_name)
+
+            if not os.path.exists(plugin_base_dir):
+                continue
+
+            # GLOBAL plugin: applies to all hosts.
+            if plugin_type == plugin_base.GLOBAL:
+                global_dir = os.path.join(plugin_base_dir, "global")
+                if os.path.exists(global_dir):
+                    ckpt_path = os.path.join(global_dir, f"model_{live_version}.ckpt")
+                    if os.path.exists(ckpt_path):
+                        with open(ckpt_path, "rb") as f:
+                            plugin_instance = pickle.load(f)
+                        self.global_plugins.append(plugin_instance)
+                    else:
+                        other_ckpts = [f for f in os.listdir(global_dir) if f.endswith(".ckpt")]
+                        if other_ckpts:
+                            print(
+                                f"Warning: Checkpoint for global plugin '{name}' version '{live_version}' "
+                                f"not found in '{global_dir}'. Existing checkpoints {other_ckpts} "
+                                f"will not be loaded (no fallback)."
+                            )
+
+            # HOST plugin: per-host instances.
+            elif plugin_type == plugin_base.HOST:
+                for entry in sorted(os.listdir(plugin_base_dir)):
+                    host_dir = os.path.join(plugin_base_dir, entry)
+                    if not os.path.isdir(host_dir) or entry == "global":
+                        continue
+                    host = entry
+                    ckpt_path = os.path.join(host_dir, f"model_{live_version}.ckpt")
+                    if os.path.exists(ckpt_path):
+                        with open(ckpt_path, "rb") as f:
+                            plugin_instance = pickle.load(f)
+                        if host not in self.host_plugins:
+                            self.host_plugins[host] = []
+                        self.host_plugins[host].append(plugin_instance)
+                    else:
+                        other_ckpts = [f for f in os.listdir(host_dir) if f.endswith(".ckpt")]
+                        if other_ckpts:
+                            print(
+                                f"Warning: Checkpoint for host '{host}' plugin '{name}' version '{live_version}' "
+                                f"not found in '{host_dir}'. Existing checkpoints {other_ckpts} "
+                                f"will not be loaded (no fallback)."
+                            )
 
     def reload_plugins(self) -> None:
         """Reloads all plugins and triggers reloading of all plugin checkpoints.
 
-        Re-validates and reloads plugin configuration modules from server_config.
-        Then iterates through all instantiated plugins, reloading their checkpoints
-        from disk. If the version in a checkpoint does not match the current
-        plugin version, the checkpoint version is overridden and the plugin
-        operating mode is reset to LEARNING.
+        Re-validates plugin configuration modules from server_config.
+        Then re-scans the knowledge base directory to reload all global and host-specific checkpoints.
         """
         # Reload plugin configuration.
         self.prepare_plugins()
 
-        # Sync instantiated plugin versions with reloaded module versions.
-        for plugin in self.plugins:
-            if plugin.name in self.plugins_version:
-                plugin.version = self.plugins_version[plugin.name]
-
-        # Trigger reloading of all checkpoints.
+        # Reload all checkpoints for global and host plugins.
         self.load_existing_plugin_models()
 
     def ingest_batch(self, batch: Any) -> Any:

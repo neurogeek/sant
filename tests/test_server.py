@@ -1,13 +1,16 @@
 """Unit tests for SANT Server plugin registration, model loading, and reloading."""
 
+import io
 import os
 import tempfile
 import unittest
+from contextlib import redirect_stdout
 from types import ModuleType
 
 from santlib import exceptions
-from santlib.plugins import plugin_base
+from santlib.plugins import compute, os_allowlist, plugin_base, process_allowlist
 from santlib.plugins.compute import ComputeAnomalyDetector
+from santlib.plugins.os_allowlist import OSAllowlistDetector
 from santlib.plugins.process_allowlist import ProcessAllowlistDetector
 from sant_server import SANT_Server
 
@@ -56,62 +59,73 @@ class TestSANTServer(unittest.TestCase):
             self.assertTrue(os.path.exists(kb_dir))
             self.assertEqual(server.kb_path, kb_dir)
 
-    def test_server_load_existing_plugin_models(self):
-        """Verifies that load_existing_plugin_models loads existing checkpoints from disk."""
+    def test_server_load_existing_plugin_models_global_and_host(self):
+        """Verifies that load_existing_plugin_models loads checkpoints into global_plugins and host_plugins."""
         with tempfile.TemporaryDirectory() as temp_dir:
-            # Train and save checkpoint for a detector.
-            detector = ComputeAnomalyDetector(
+            # 1. Train and save checkpoint for a HOST detector.
+            host_detector = ComputeAnomalyDetector(
                 feature_names=["cpu", "memory"],
                 host_name="worker-01",
             )
-            detector.kb_path = temp_dir
-            detector.set_operating_mode(plugin_base.DETECTING)
-            detector.custom_data = "learned_weights"
-            saved_path = detector.save_checkpoint()
-            self.assertTrue(os.path.exists(saved_path))
-            self.assertTrue(detector.has_checkpoint())
+            host_detector.kb_path = temp_dir
+            host_detector.set_operating_mode(plugin_base.DETECTING)
+            host_detector.custom_data = "learned_weights"
+            saved_host_path = host_detector.save_checkpoint()
+            self.assertTrue(os.path.exists(saved_host_path))
 
-            # Create fresh server and fresh detector instance in LEARNING mode.
+            # 2. Save a GLOBAL detector checkpoint.
+            dummy_allowlist = os.path.join(temp_dir, "allowlist.txt")
+            with open(dummy_allowlist, "w") as f:
+                f.write("Linux|6.8.0|x86_64\n")
+
+            global_detector = OSAllowlistDetector(allowlist_file_path=dummy_allowlist)
+            global_detector.kb_path = temp_dir
+            saved_global_path = global_detector.save_checkpoint()
+            self.assertTrue(os.path.exists(saved_global_path))
+
+            # 3. Create server and initialize to discover checkpoints from disk.
             server = SANT_Server()
             server.config = {"knowledge_base_dir_path": temp_dir}
             server.initialize()
 
-            fresh_detector = ComputeAnomalyDetector(
-                feature_names=["cpu", "memory"],
-                host_name="worker-01",
-            )
-            fresh_detector.kb_path = temp_dir
-            self.assertEqual(fresh_detector.get_operating_mode(), plugin_base.LEARNING)
+            # Verify global plugins were registered.
+            self.assertEqual(len(server.global_plugins), 1)
+            self.assertEqual(server.global_plugins[0].name, "OS Allowlist Detector")
 
-            # Register detector with server and load existing models.
-            server.register_plugin(fresh_detector)
-            loaded = server.load_existing_plugin_models()
+            # Verify host plugins were registered for worker-01.
+            self.assertIn("worker-01", server.host_plugins)
+            self.assertEqual(len(server.host_plugins["worker-01"]), 1)
+            loaded_host_plugin = server.host_plugins["worker-01"][0]
+            self.assertEqual(loaded_host_plugin.get_operating_mode(), plugin_base.DETECTING)
+            self.assertEqual(getattr(loaded_host_plugin, "custom_data", None), "learned_weights")
 
-            self.assertEqual(len(loaded), 1)
-            self.assertEqual(fresh_detector.get_operating_mode(), plugin_base.DETECTING)
-            self.assertEqual(getattr(fresh_detector, "custom_data", None), "learned_weights")
+            # Verify get_plugins_for_host returns both global and host plugins.
+            combined = server.get_plugins_for_host("worker-01")
+            self.assertEqual(len(combined), 2)
 
-    def test_server_load_existing_models_when_no_checkpoint_exists(self):
-        """Verifies that load_existing_plugin_models skips plugins without checkpoints."""
+    def test_server_load_existing_models_multiple_hosts(self):
+        """Verifies that checkpoints for multiple distinct hosts are loaded into host_plugins."""
         with tempfile.TemporaryDirectory() as temp_dir:
+            for host_id in ["node-alpha", "node-beta"]:
+                detector = ProcessAllowlistDetector(host_name=host_id)
+                detector.kb_path = temp_dir
+                detector.set_operating_mode(plugin_base.DETECTING)
+                detector.save_checkpoint()
+
             server = SANT_Server()
             server.config = {"knowledge_base_dir_path": temp_dir}
             server.initialize()
 
-            detector = ProcessAllowlistDetector(host_name="node-99")
-            detector.kb_path = temp_dir
-            self.assertFalse(detector.has_checkpoint())
+            self.assertIn("node-alpha", server.host_plugins)
+            self.assertIn("node-beta", server.host_plugins)
+            self.assertEqual(len(server.host_plugins["node-alpha"]), 1)
+            self.assertEqual(len(server.host_plugins["node-beta"]), 1)
+            self.assertEqual(server.host_plugins["node-alpha"][0].host_name, "node-alpha")
+            self.assertEqual(server.host_plugins["node-beta"][0].host_name, "node-beta")
 
-            server.register_plugin(detector)
-            loaded = server.load_existing_plugin_models()
-
-            self.assertEqual(len(loaded), 0)
-            self.assertEqual(detector.get_operating_mode(), plugin_base.LEARNING)
-
-    def test_server_reload_plugins_same_version_preserves_detecting_mode(self):
-        """Verifies that reload_plugins retains DETECTING mode when versions match."""
+    def test_server_reload_plugins_same_version_preserves_models(self):
+        """Verifies that reload_plugins reloads checkpoints when versions match."""
         with tempfile.TemporaryDirectory() as temp_dir:
-            # Save detector checkpoint at version 1.0 in DETECTING mode.
             detector = ComputeAnomalyDetector(
                 feature_names=["cpu", "memory"],
                 host_name="worker-02",
@@ -125,22 +139,18 @@ class TestSANTServer(unittest.TestCase):
             server.config = {"knowledge_base_dir_path": temp_dir}
             server.initialize()
 
-            fresh_detector = ComputeAnomalyDetector(
-                feature_names=["cpu", "memory"],
-                host_name="worker-02",
-            )
-            fresh_detector.kb_path = temp_dir
-            fresh_detector.version = 1.0
-            server.register_plugin(fresh_detector)
+            self.assertIn("worker-02", server.host_plugins)
+            self.assertEqual(server.host_plugins["worker-02"][0].get_operating_mode(), plugin_base.DETECTING)
 
             # Reload plugins when versions match.
             server.reload_plugins()
 
-            self.assertEqual(fresh_detector.version, 1.0)
-            self.assertEqual(fresh_detector.get_operating_mode(), plugin_base.DETECTING)
+            self.assertIn("worker-02", server.host_plugins)
+            self.assertEqual(server.host_plugins["worker-02"][0].version, 1.0)
+            self.assertEqual(server.host_plugins["worker-02"][0].get_operating_mode(), plugin_base.DETECTING)
 
-    def test_server_reload_plugins_version_mismatch_overrides_version_and_resets_learning(self):
-        """Verifies that reload_plugins overrides version and resets mode to LEARNING on mismatch."""
+    def test_server_reload_plugins_version_mismatch_warns_and_no_fallback(self):
+        """Verifies that reload_plugins prints a warning and skips loading when versions mismatch."""
         with tempfile.TemporaryDirectory() as temp_dir:
             # Save detector checkpoint at old version 1.0 in DETECTING mode.
             detector = ComputeAnomalyDetector(
@@ -156,13 +166,8 @@ class TestSANTServer(unittest.TestCase):
             server.config = {"knowledge_base_dir_path": temp_dir}
             server.initialize()
 
-            fresh_detector = ComputeAnomalyDetector(
-                feature_names=["cpu", "memory"],
-                host_name="worker-03",
-            )
-            fresh_detector.kb_path = temp_dir
-            fresh_detector.version = 1.0
-            server.register_plugin(fresh_detector)
+            # Initially loaded version 1.0.
+            self.assertIn("worker-03", server.host_plugins)
 
             # Simulate updated plugin configuration with version 2.0.
             mock_compute = ModuleType("compute")
@@ -177,12 +182,16 @@ class TestSANTServer(unittest.TestCase):
             mock_config.SANT_PLUGINS = [mock_compute]
             server.config = mock_config
 
-            # Trigger reload plugins.
-            server.reload_plugins()
+            # Trigger reload plugins and capture warning output.
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                server.reload_plugins()
 
-            # Version should be overridden to 2.0 and operating mode reset to LEARNING.
-            self.assertEqual(fresh_detector.version, 2.0)
-            self.assertEqual(fresh_detector.get_operating_mode(), plugin_base.LEARNING)
+            # Warning should be printed and no fallback to version 1.0 applied.
+            output = buf.getvalue()
+            self.assertIn("Warning", output)
+            self.assertIn("will not be loaded (no fallback)", output)
+            self.assertNotIn("worker-03", server.host_plugins)
 
 
 if __name__ == "__main__":
