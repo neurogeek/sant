@@ -1,1 +1,7 @@
+numpy
+pandas
+scikit-learn
+torch
 requests
+psutil
+river>=0.27.0
