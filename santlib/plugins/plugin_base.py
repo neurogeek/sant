@@ -472,21 +472,3 @@ def load_plugin_checkpoint(path: str) -> SANT_Plugin:
     with open(path, "rb") as f:
         return pickle.load(f)
 
-    def ingest_batch(self, batch: Any) -> Any:
-        """Ingests a telemetry batch and returns anomaly detection response(s).
-
-        Concrete subclasses must implement this method to evaluate telemetry.
-
-        Args:
-            batch: Telemetry data batch (dict or list of event dicts).
-
-        Returns:
-            SANT_Plugin_Resp instance or list of SANT_Plugin_Resp instances.
-
-        Raises:
-            NotImplementedError: If not overridden by a concrete subclass.
-        """
-        raise NotImplementedError(
-            f"Plugin {self.name} must implement the ingest_batch method."
-        )
-
