@@ -33,6 +33,8 @@ Architecture & Workflow:
      distance from its learned mean.
 """
 
+from typing import Any, Dict, List, Optional, Union
+
 import numpy as np
 import pandas as pd
 from river import anomaly
@@ -42,6 +44,9 @@ from santlib.welford import MultivariateWelfordNormalizer
 from santlib.plugins import plugin_base
 from santlib.plugins.plugin_base import SANT_Plugin, SANT_Plugin_Resp
 
+# Sentinel for required host_name argument validation.
+_REQUIRED: Any = object()
+
 # Required SANT Plug-in metadata.
 SANT_MODULE_NAME = 'Compute Anomaly Detector'
 SANT_MODULE_VERSION = 1.0
@@ -49,8 +54,8 @@ SANT_MODULE_RESPONSES = plugin_base.SINGLE_RESPONSE
 SANT_CLIENT_FIELDS = ['timestamp', 'cpu', 'memory']
 SANT_PLUGIN_TYPE = plugin_base.HOST
 
-# This plug-in depends on data on an aggregation window of 60 1-second telemetry
-# readings per minute batch.
+# This plug-in depends on telemetry aggregated across a 60-second window.
+# Each batch contains 60 1-second telemetry readings.
 BATCH_SIZE = 60
 
 
@@ -82,9 +87,9 @@ class ComputeBatchFeatureExtractor:
 
     def __init__(self):
         """Precomputes fixed time-axis constants for O(1) linear regression slope calculations."""
-        # For a fixed window of BATCH_SIZE (60 points: t = 0, 1, ..., 59), the centered time
-        # axis and its sum of squared deviations do not change between batches.
-        # Precomputing them avoids redundant linear algebra operations per batch.
+        # For a fixed window of BATCH_SIZE (60 points), the centered time axis is constant.
+        # Its sum of squared deviations does not change between batches.
+        # Precomputing these values avoids redundant linear algebra operations per batch.
         self._time_axis = np.arange(BATCH_SIZE, dtype=np.float64)
         self._time_axis_centered_around_mean = self._time_axis - self._time_axis.mean()
         self._time_axis_variance = np.sum(self._time_axis_centered_around_mean ** 2)
@@ -118,7 +123,8 @@ class ComputeBatchFeatureExtractor:
         hour_cos = float(np.cos(2.0 * np.pi * hour_float / 24.0))
 
         # Calendar indicator for weekday vs. weekend operating regimes.
-        is_weekend = 1.0 if timestamp.dayofweek >= 5 else 0.0
+        day_idx = getattr(timestamp, 'day_of_week', getattr(timestamp, 'dayofweek', 0))
+        is_weekend = 1.0 if day_idx >= 5 else 0.0
 
         # CPU and RAM aggregates.
         cpu_mean = float(np.mean(cpu))
@@ -169,8 +175,8 @@ class ComputeAnomalyDetector(SANT_Plugin):
 
     def __init__(
         self,
-        feature_names: list[str],
-        host_name: str,
+        feature_names: Optional[list[str]] = None,
+        host_name: Any = _REQUIRED,
         n_trees: int = 50,
         height: int = 8,
         window_size: int = 1440,
@@ -180,7 +186,8 @@ class ComputeAnomalyDetector(SANT_Plugin):
         """Initializes the River Half-Space Trees anomaly detector.
 
         Args:
-            feature_names: List of feature names extracted by ComputeBatchFeatureExtractor.
+            feature_names: Optional list of feature names extracted by ComputeBatchFeatureExtractor.
+                Defaults to the 16 features defined in ComputeBatchFeatureExtractor.FEATURE_NAMES.
             host_name: Required identifier of the host machine being monitored.
             n_trees: Number of random half-space trees in the ensemble (default: 50).
             height: Maximum tree depth (default: 8, yields 2^8 = 256 leaves per tree).
@@ -188,10 +195,14 @@ class ComputeAnomalyDetector(SANT_Plugin):
             threshold_percentile: Percentile of baseline scores used as alert threshold (default: 98.0).
             seed: Random seed for reproducible tree construction.
         """
+        if host_name is _REQUIRED:
+            raise TypeError("ComputeAnomalyDetector missing required argument: 'host_name'.")
         if not host_name:
             raise exceptions.InvalidArgumentError(
                 "ComputeAnomalyDetector is a HOST-type plugin and requires a valid host_name."
             )
+        if feature_names is None:
+            feature_names = list(ComputeBatchFeatureExtractor.FEATURE_NAMES)
         super().__init__(
             SANT_MODULE_NAME,
             SANT_CLIENT_FIELDS,
@@ -248,8 +259,8 @@ class ComputeAnomalyDetector(SANT_Plugin):
         self.set_operating_mode(plugin_base.DETECTING)
         self.mode = plugin_base.DETECTING
 
-    def ingest_batch(self, x_raw: dict, persist_batches: int = 2) -> SANT_Plugin_Resp:
-        """Ingests a feature dictionary and returns an anomaly evaluation response.
+    def ingest_batch(self, x_raw: Union[dict, list], persist_batches: int = 2) -> SANT_Plugin_Resp:
+        """Ingests a feature dictionary or telemetry event list and returns an evaluation response.
 
         * LEARNING Mode:
           Updates normalizer statistics, scores normalized features, updates tree structure,
@@ -260,18 +271,29 @@ class ComputeAnomalyDetector(SANT_Plugin):
           culprit feature.
 
         Args:
-            x_raw: Raw feature dict from ComputeBatchFeatureExtractor.transform().
+            x_raw: Raw feature dict from ComputeBatchFeatureExtractor.transform(), or a list of
+                60 1-second telemetry event dictionaries.
             persist_batches: Number of consecutive outlier batches required before alerting.
 
         Returns:
             SANT_Plugin_Resp indicating status, alert flag, anomaly score, threshold, and culprit.
         """
+        if isinstance(x_raw, list):
+            extractor = ComputeBatchFeatureExtractor()
+            batch_slice = x_raw[:BATCH_SIZE]
+            batch_dict = {
+                "cpu": [e.get("cpu", 0.0) for e in batch_slice],
+                "ram": [e.get("ram", e.get("memory", 0.0)) for e in batch_slice],
+                "timestamp": batch_slice[0].get("timestamp") if batch_slice and "timestamp" in batch_slice[0] else pd.Timestamp.now(),
+            }
+            x_raw = extractor.transform(batch_dict)
+
         if self.mode == plugin_base.LEARNING:
             self.total_batches += 1
             self.normalizer.update(x_raw)
             x_unit = self.normalizer.score(x_raw)
 
-            # Score BEFORE learn_one() so sample is evaluated against prior reference mass
+            # Score BEFORE learn_one() so sample is evaluated against prior reference mass.
             anomaly_score = float(self.hst.score_one(x_unit))
             self.hst.learn_one(x_unit)
 
