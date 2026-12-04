@@ -13,6 +13,7 @@ from typing import Any, Dict, List, Optional, Union
 
 from santlib import exceptions
 from santlib.config import server_config
+from santlib.notification_manager import NotificationManager
 from santlib.plugins import plugin_base
 from santlib.utils import LOG_ERROR
 
@@ -28,7 +29,7 @@ class SANT_Server:
         plugin_modules: List of loaded plugin modules.
         global_plugins: List of loaded global plugin detector instances.
         host_plugins: Mapping of host names to lists of loaded host-specific plugin instances.
-        pending_alerts: Queue of triggered alert responses awaiting dispatch.
+        notification_manager: Alert notification manager owning pending alerts and dispatch.
         initialized: Boolean indicating whether initialize() has been executed.
         kb_path: Filesystem path to the Knowledge Base root directory.
     """
@@ -44,7 +45,7 @@ class SANT_Server:
         self.plugin_modules: List[Any] = []
         self.global_plugins: List[plugin_base.SANT_Plugin] = []
         self.host_plugins: Dict[str, List[plugin_base.SANT_Plugin]] = {}
-        self.pending_alerts: List[plugin_base.SANT_Plugin_Resp] = []
+        self.notification_manager: NotificationManager = NotificationManager(self.config)
         self.initialized: bool = False
         self.__kb_path: Optional[str] = None
 
@@ -81,8 +82,16 @@ class SANT_Server:
         # Reload plugins that might already exist.
         self.reload_plugins()
 
+        # Reload configuration and start the alert notification manager.
+        self.notification_manager.reload(self.config)
+        self.notification_manager.start()
+
         # Mark server as initialized.
         self.initialized = True
+
+    def stop(self) -> None:
+        """Stops server background components such as the notification manager."""
+        self.notification_manager.stop()
 
     def prepare_plugins(self) -> None:
         """Loads and validates configured plugins from self.config.
@@ -389,7 +398,7 @@ class SANT_Server:
 
         Validates the batch length (at least 60 events), resolves the host, creates new plugin
         instances in LEARNING mode if none exist for that host, cycles through every global plugin
-        and matching host plugin, and enqueues triggered alerts in self.pending_alerts.
+        and matching host plugin, and enqueues responses in self.notification_manager.
 
         Args:
             batch: List of at least 60 telemetry event dictionaries.
@@ -438,12 +447,10 @@ class SANT_Server:
             resp = plugin.ingest_batch(batch)
             if isinstance(resp, list):
                 for r in resp:
-                    if r.alert:
-                        self.pending_alerts.append(r)
+                    self.notification_manager.enqueue_alert(r)
                     responses.append(r)
             elif resp is not None:
-                if resp.alert:
-                    self.pending_alerts.append(resp)
+                self.notification_manager.enqueue_alert(resp)
                 responses.append(resp)
 
         return responses
@@ -517,7 +524,7 @@ class SANT_Server:
                 print(
                     f"Server successfully ingested batch of {len(batch)} events. "
                     f"Generated {len(responses)} plugin responses. "
-                    f"Pending alerts: {len(self.pending_alerts)}."
+                    f"Pending alerts: {len(self.notification_manager.pending_alerts)}."
                 )
 
                 response_content = json.dumps({
@@ -525,7 +532,7 @@ class SANT_Server:
                     "message": "Batch ingested successfully",
                     "batch_size": len(batch),
                     "responses": [r.to_dict() for r in responses],
-                    "pending_alerts": len(self.pending_alerts),
+                    "pending_alerts": len(self.notification_manager.pending_alerts),
                 })
                 response = (
                     "HTTP/1.1 200 OK\r\n"
@@ -601,8 +608,11 @@ async def main() -> None:
     tcp_server = await asyncio.start_server(server.handle_client, host, port)
     print(f'Serving low-level asyncio stream on http://{host}:{port}')
 
-    async with tcp_server:
-        await tcp_server.serve_forever()
+    try:
+        async with tcp_server:
+            await tcp_server.serve_forever()
+    finally:
+        server.stop()
 
 
 if __name__ == "__main__":
