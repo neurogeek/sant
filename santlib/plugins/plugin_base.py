@@ -198,7 +198,7 @@ class SANT_Plugin:
         self.operating_mode: int = LEARNING
         try:
             from santlib.config import server_config
-            self.kb_path: str = getattr(server_config, "KNOWLEDGE_BASE_DIR_PATH", "config/KB")
+            self.kb_path: str = server_config.SERVER.knowledge_base_dir_path
         except Exception:
             self.kb_path: str = "config/KB"
 
