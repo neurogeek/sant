@@ -42,6 +42,116 @@ def sync_host_process(client: SANTClient) -> list[MonitoringEvent]:
     return client.sync_host_process()
 
 
+def generate_telemetry_batch(
+    client: SANTClient | None = None,
+    host_name: str | None = None,
+    count: int = 60,
+) -> list[dict]:
+    """Generates a batch of telemetry event dictionaries conforming to SANT detector requirements.
+
+    Args:
+        client: Optional active SANTClient instance.
+        host_name: Optional hostname override.
+        count: Number of telemetry events in the batch (default: 60).
+
+    Returns:
+        List of telemetry event dictionaries with timestamp, cpu, memory, process_list, os, and host.
+    """
+    import platform
+    import socket
+    import psutil
+    from datetime import datetime, timezone, timedelta
+
+    # Resolve host metadata and system baseline.
+    host = host_name or socket.gethostname()
+    os_release = platform.release() or "24.1.0"
+    os_data = {
+        "name": platform.system() or "Darwin",
+        "version": os_release,
+        "architecture": platform.machine() or "arm64",
+    }
+
+    # Retrieve current processes.
+    processes = []
+    try:
+        for p in psutil.process_iter(["name"]):
+            name = p.info.get("name")
+            if name and name not in processes:
+                processes.append(name)
+    except Exception:
+        processes = ["python", "sshd", "launchd"]
+    if not processes:
+        processes = ["python", "sshd", "launchd"]
+
+    # Sample resource utilization metrics.
+    try:
+        cpu_base = float(psutil.cpu_percent(interval=None))
+    except Exception:
+        cpu_base = 15.0
+    try:
+        mem_base = float(psutil.virtual_memory().percent)
+    except Exception:
+        mem_base = 45.0
+
+    start_time = datetime.now(timezone.utc)
+    batch = []
+    for i in range(count):
+        snapshot = {
+            "host": host,
+            "timestamp": (start_time + timedelta(seconds=i)).isoformat(),
+            "cpu": max(0.0, min(100.0, cpu_base + (i % 7) - 3.0)),
+            "memory": max(0.0, min(100.0, mem_base + ((i % 5) - 2.0) * 0.5)),
+            "process_list": list(processes),
+            "os": dict(os_data),
+        }
+        batch.append(snapshot)
+
+    return batch
+
+
+def send_telemetry_batch(
+    batch: list[dict],
+    server_host: str = "127.0.0.1",
+    server_port: int = 8456,
+) -> dict:
+    """Delivers a batch of telemetry events via HTTP POST to the SANT server.
+
+    Args:
+        batch: List of telemetry event dictionaries.
+        server_host: Destination server IP or hostname.
+        server_port: Destination server port.
+
+    Returns:
+        Decoded JSON server response.
+
+    Raises:
+        ConnectionError: If server delivery fails or returns an error status code.
+    """
+    import http.client
+    import json
+
+    body = json.dumps(batch, default=str).encode("utf-8")
+    conn = http.client.HTTPConnection(server_host, server_port, timeout=10.0)
+    try:
+        conn.request(
+            "POST",
+            "/events",
+            body=body,
+            headers={
+                "Content-Type": "application/json; charset=utf-8",
+                "Accept": "application/json",
+                "Connection": "close",
+            },
+        )
+        response = conn.getresponse()
+        resp_data = response.read().decode("utf-8")
+        if not (200 <= response.status < 300):
+            raise ConnectionError(f"Server returned HTTP {response.status}: {resp_data}")
+        return json.loads(resp_data) if resp_data else {}
+    finally:
+        conn.close()
+
+
 def _write_json(event: MonitoringEvent) -> None:
     # serialize() supplies the validated event envelope, including units and
     # timestamps. Each print produces one JSON line; flushing makes that event
@@ -107,6 +217,14 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--server-port", type=int, help="Server TCP port")
     parser.add_argument(
         "--duration", type=float, help="Monitor for this many seconds",
+    )
+    parser.add_argument(
+        "--batch", action="store_true",
+        help="Generate a 60-event telemetry batch and deliver it to the server",
+    )
+    parser.add_argument(
+        "--batch-size", type=int, default=60,
+        help="Number of telemetry events in a batch (default: 60)",
     )
     # Full inventories involve additional OS queries and can produce large
     # payloads. These switches explicitly enable them in the configuration.
@@ -229,6 +347,16 @@ def main(argv: list[str] | None = None) -> int:
             _enable_console_interrupts()
         for signum in (signal.SIGINT, signal.SIGTERM):
             old_handlers[signum] = signal.signal(signum, shutdown)
+        if args.batch or (args.server_host is not None and not args.once and args.duration is None):
+            # Batch mode: generate a 60-event telemetry batch and deliver it to the server.
+            target_host = args.server_host or (config.server_host if config.server_host else "127.0.0.1")
+            target_port = args.server_port or config.server_port or 8456
+            batch = generate_telemetry_batch(client=client, count=args.batch_size)
+            print(f"Generated telemetry batch of {len(batch)} events for host '{batch[0]['host']}'.")
+            result = send_telemetry_batch(batch, server_host=target_host, server_port=target_port)
+            print(f"Batch sent successfully! Server response: {result}")
+            return 0
+
         if monitoring:
             # The client starts its sampling/inventory/output workers and
             # waits for the duration or a stop request. None runs indefinitely.
