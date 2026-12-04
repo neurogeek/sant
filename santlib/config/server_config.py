@@ -1,11 +1,16 @@
 from dataclasses import dataclass, field
 from typing import List, Optional
 
-SERVER_ADDRESS = "127.0.0.1"
-SERVER_PORT = 8456
-KNOWLEDGE_BASE_DIR_PATH = 'config/KB'
-FAIL_ON_INVALID_BATCH = False
-FAIL_ON_INVALID_PLUGINS = False
+
+@dataclass
+class ServerConfig:
+    """Configuration settings for the SANT anomaly detection server."""
+
+    address: str = "127.0.0.1"
+    port: int = 8456
+    knowledge_base_dir_path: str = "config/KB"
+    fail_on_invalid_batch: bool = False
+    fail_on_invalid_plugins: bool = False
 
 
 @dataclass
@@ -24,6 +29,7 @@ class NotificationManagerConfig:
     sender_email: str = "sant-alerts@localhost"
 
 
+SERVER = ServerConfig()
 NOTIFICATION_MANAGER = NotificationManagerConfig()
 
 from santlib.plugins import compute

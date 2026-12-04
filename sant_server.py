@@ -54,17 +54,17 @@ class SANT_Server:
         """Resolves the current knowledge base directory path from configuration."""
         if self.__kb_path is not None:
             return self.__kb_path
-        if self.config:
-            self.__kb_path = getattr(self.config, 'KNOWLEDGE_BASE_DIR_PATH', None)
+        if self.config and hasattr(self.config, 'SERVER'):
+            self.__kb_path = self.config.SERVER.knowledge_base_dir_path
         if self.__kb_path is None:
             raise exceptions.InvalidArgumentError(
-                'santlib/config/server_config.py MUST define KNOWLEDGE_BASE_DIR_PATH.'
-                ' With current configuration, KNOWLEDGE_BASE_DIR_PATH cannot be resolved.')
+                'santlib/config/server_config.py MUST define SERVER.knowledge_base_dir_path.'
+                ' With current configuration, knowledge_base_dir_path cannot be resolved.')
         return self.__kb_path
 
     @kb_path.setter
     def kb_path(self, value: str) -> None:
-        self._kb_path = value
+        self.__kb_path = value
 
     @property
     def plugins(self) -> List[plugin_base.SANT_Plugin]:
@@ -119,7 +119,7 @@ class SANT_Server:
                     fields,
                     plugin_type is not None,
                 ]):
-                    if self.config.FAIL_ON_INVALID_PLUGINS:
+                    if self.config.SERVER.fail_on_invalid_plugins:
                         raise exceptions.InvalidPluginError(
                             f"Plugin {getattr(plugin, '__name__', plugin)} is invalid."
                         )
@@ -141,8 +141,8 @@ class SANT_Server:
         # Prepare KB dir path, if it doesn't exist.
         target_kb = self.kb_path
         if not target_kb:
-            LOG_ERROR('knowledge_base_dir_path not found in server.cfg,'
-                    f' using default path: {self.config.KNOWLEDGE_BASE_DIR_PATH}')
+            LOG_ERROR('knowledge_base_dir_path not found in server_config,'
+                    f' using default path: {self.config.SERVER.knowledge_base_dir_path}')
         if not os.path.exists(target_kb):
             try:
                 os.makedirs(target_kb, exist_ok=True)
@@ -415,7 +415,7 @@ class SANT_Server:
         try:
             self.validate_batch(batch)
         except Exception as e:
-            if self.config.FAIL_ON_INVALID_BATCH:
+            if self.config.SERVER.fail_on_invalid_batch:
                 raise e
             LOG_ERROR(f"Invalid batch {e}")
             return responses
@@ -424,7 +424,7 @@ class SANT_Server:
         target_host = host or self._extract_host_from_batch(batch)
         if not target_host:
             error_message = "Host identifier could not be determined from the telemetry batch."
-            if self.config.FAIL_ON_INVALID_BATCH:
+            if self.config.SERVER.fail_on_invalid_batch:
                 raise exceptions.InvalidArgumentError(error_message)
             LOG_ERROR(error_message)
             return responses
@@ -594,15 +594,11 @@ async def main() -> None:
         LOG_ERROR(e)
 
     print('Starting server with the following settings:')
-    print(server.config)
+    print(server.config.SERVER)
 
     # Determine server host address and listening port from configuration.
-    if isinstance(server.config, dict):
-        host = server.config.get('server_address', server.config.get('SERVER_ADDRESS', '127.0.0.1'))
-        port = int(server.config.get('server_port', server.config.get('SERVER_PORT', 8456)))
-    else:
-        host = getattr(server.config, 'SERVER_ADDRESS', getattr(server.config, 'server_address', '127.0.0.1'))
-        port = int(getattr(server.config, 'SERVER_PORT', getattr(server.config, 'server_port', 8456)))
+    host = server.config.SERVER.address
+    port = int(server.config.SERVER.port)
 
     # Spin up low level TCP server.
     tcp_server = await asyncio.start_server(server.handle_client, host, port)
