@@ -27,3 +27,8 @@ santlib/plugins/__pycache__/compute.cpython-314.pyc
 santlib/plugins/__pycache__/plugin_base.cpython-314.pyc
 santlib/plugins/__pycache__/process_allowlist.cpython-314.pyc
 */*.cpython.*.pyc
+__pycache__/sant_server.cpython-314.pyc
+santlib/__pycache__/notification_manager.cpython-314.pyc
+santlib/config/__pycache__/server_config.cpython-314.pyc
+tests/__pycache__/test_notification_manager.cpython-314.pyc
+tests/__pycache__/test_server.cpython-314.pyc
