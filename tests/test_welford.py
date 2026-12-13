@@ -1,139 +1,150 @@
 """Unit tests for santlib.welford normalizers and sigmoid function."""
 
-import unittest
-import numpy as np
+import pytest
 
 from santlib.welford import (
-    sigmoid,
-    WelfordNormalizer,
-    ScalarWelfordNormalizer,
     MultivariateWelfordNormalizer,
+    ScalarWelfordNormalizer,
+    WelfordNormalizer,
+    sigmoid,
 )
 
 
-class TestSigmoid(unittest.TestCase):
+class TestSigmoid:
+    """Tests for the sigmoid activation function."""
+
     def test_sigmoid_values(self):
-        # z = 0 -> sigmoid = 0.5
-        self.assertAlmostEqual(sigmoid(0.0), 0.5)
+        """Verifies sigmoid output behavior across zero, positive, negative, and extreme values."""
+        # z = 0 -> sigmoid = 0.5.
+        assert sigmoid(0.0) == pytest.approx(0.5)
 
-        # positive z -> sigmoid > 0.5
-        self.assertGreater(sigmoid(2.0), 0.5)
+        # Positive z -> sigmoid > 0.5.
+        assert sigmoid(2.0) > 0.5
 
-        # negative z -> sigmoid < 0.5
-        self.assertLess(sigmoid(-2.0), 0.5)
+        # Negative z -> sigmoid < 0.5.
+        assert sigmoid(-2.0) < 0.5
 
-        # extreme positive z approaches 1.0
-        self.assertGreater(sigmoid(10.0), 0.99)
+        # Extreme positive z approaches 1.0.
+        assert sigmoid(10.0) > 0.99
 
-        # extreme negative z approaches 0.0
-        self.assertLess(sigmoid(-10.0), 0.01)
+        # Extreme negative z approaches 0.0.
+        assert sigmoid(-10.0) < 0.01
 
 
-class TestClassHierarchy(unittest.TestCase):
+class TestClassHierarchy:
+    """Tests for WelfordNormalizer inheritance and ABC enforcement."""
+
     def test_inheritance(self):
-        self.assertTrue(issubclass(ScalarWelfordNormalizer, WelfordNormalizer))
-        self.assertTrue(issubclass(MultivariateWelfordNormalizer, WelfordNormalizer))
+        """Verifies concrete normalizers inherit from WelfordNormalizer."""
+        assert issubclass(ScalarWelfordNormalizer, WelfordNormalizer)
+        assert issubclass(MultivariateWelfordNormalizer, WelfordNormalizer)
 
     def test_abstract_base_class(self):
-        # WelfordNormalizer cannot be directly instantiated because it is an ABC
-        with self.assertRaises(TypeError):
+        """Verifies WelfordNormalizer cannot be directly instantiated."""
+        # WelfordNormalizer cannot be directly instantiated because it is an ABC.
+        with pytest.raises(TypeError):
             WelfordNormalizer()
 
 
-class TestScalarWelfordNormalizer(unittest.TestCase):
+class TestScalarWelfordNormalizer:
+    """Tests for ScalarWelfordNormalizer initialization, updates, scoring, and operators."""
+
     def test_scalar_initialization(self):
+        """Verifies initial zero state of ScalarWelfordNormalizer."""
         w = ScalarWelfordNormalizer()
-        self.assertEqual(w.count, 0)
-        self.assertEqual(w.mean, 0.0)
-        self.assertEqual(w.M2, 0.0)
-        self.assertEqual(w.var, 0.0)
+        assert w.count == 0
+        assert w.mean == 0.0
+        assert w.M2 == 0.0
+        assert w.var == 0.0
 
     def test_scalar_welford_updates(self):
+        """Verifies running count, mean, and variance calculations during updates."""
         w = ScalarWelfordNormalizer()
         w.update(10)
-        self.assertEqual(w.count, 1)
-        self.assertEqual(w.mean, 10.0)
-        self.assertEqual(w.var, 0.0)
+        assert w.count == 1
+        assert w.mean == 10.0
+        assert w.var == 0.0
 
         w.update(20)
-        self.assertEqual(w.count, 2)
-        self.assertEqual(w.mean, 15.0)
-        self.assertEqual(w.var, 25.0)
+        assert w.count == 2
+        assert w.mean == 15.0
+        assert w.var == 25.0
 
         w.update(30)
-        self.assertEqual(w.count, 3)
-        self.assertEqual(w.mean, 20.0)
-        self.assertAlmostEqual(w.var, 66.6667, places=3)
+        assert w.count == 3
+        assert w.mean == 20.0
+        assert w.var == pytest.approx(66.6667, abs=1e-3)
 
     def test_scalar_score(self):
+        """Verifies read-only anomaly scoring for mean and extreme values."""
         w = ScalarWelfordNormalizer()
         w.update(10)
         w.update(20)
         w.update(30)
 
-        # mean = 20, std ~ 8.165
-        # z = 0 -> score = 0.5
+        # Mean = 20, std ~ 8.165; z = 0 -> score = 0.5.
         score_mean = w.score(20)
-        self.assertAlmostEqual(score_mean, 0.5, places=2)
+        assert score_mean == pytest.approx(0.5, abs=1e-2)
 
-        # extreme value (100) -> score approaches 1.0 (> 0.8)
+        # Extreme value (100) -> score approaches 1.0 (> 0.8).
         score_high = w.score(100)
-        self.assertGreater(score_high, 0.8)
+        assert score_high > 0.8
 
-        # Score is read-only: does not mutate statistics
-        self.assertEqual(w.count, 3)
-        self.assertEqual(w.mean, 20.0)
+        # Score is read-only and does not mutate statistics.
+        assert w.count == 3
+        assert w.mean == 20.0
 
     def test_scalar_addition_operators(self):
+        """Verifies += and + operator support on ScalarWelfordNormalizer."""
         w = ScalarWelfordNormalizer()
         w += 10
-        self.assertEqual(w.count, 1)
-        self.assertEqual(w.mean, 10.0)
+        assert w.count == 1
+        assert w.mean == 10.0
 
         w = w + 20
-        self.assertEqual(w.count, 2)
-        self.assertEqual(w.mean, 15.0)
+        assert w.count == 2
+        assert w.mean == 15.0
 
 
-class TestMultivariateWelfordNormalizer(unittest.TestCase):
+class TestMultivariateWelfordNormalizer:
+    """Tests for MultivariateWelfordNormalizer initialization, updates, and scoring."""
+
     def test_multivariate_initialization(self):
+        """Verifies zero-initialized per-feature statistics."""
         features = ["cpu", "ram"]
         w = MultivariateWelfordNormalizer(feature_names=features)
-        self.assertEqual(w.count, 0)
-        self.assertEqual(w.mean, {"cpu": 0.0, "ram": 0.0})
-        self.assertEqual(w.var, {"cpu": 0.0, "ram": 0.0})
+        assert w.count == 0
+        assert w.mean == {"cpu": 0.0, "ram": 0.0}
+        assert w.var == {"cpu": 0.0, "ram": 0.0}
 
     def test_multivariate_updates_and_scoring(self):
+        """Verifies multi-feature updates and read-only scoring."""
         features = ["cpu", "ram"]
         w = MultivariateWelfordNormalizer(feature_names=features)
 
         w.update({"cpu": 10.0, "ram": 100.0})
-        self.assertEqual(w.count, 1)
-        self.assertEqual(w.mean["cpu"], 10.0)
-        self.assertEqual(w.mean["ram"], 100.0)
+        assert w.count == 1
+        assert w.mean["cpu"] == 10.0
+        assert w.mean["ram"] == 100.0
 
         w.update({"cpu": 20.0, "ram": 200.0})
-        self.assertEqual(w.count, 2)
-        self.assertEqual(w.mean["cpu"], 15.0)
-        self.assertEqual(w.mean["ram"], 150.0)
+        assert w.count == 2
+        assert w.mean["cpu"] == 15.0
+        assert w.mean["ram"] == 150.0
 
         w.update({"cpu": 30.0, "ram": 300.0})
-        self.assertEqual(w.count, 3)
-        self.assertEqual(w.mean["cpu"], 20.0)
-        self.assertEqual(w.mean["ram"], 200.0)
+        assert w.count == 3
+        assert w.mean["cpu"] == 20.0
+        assert w.mean["ram"] == 200.0
 
         scores = w.score({"cpu": 20.0, "ram": 200.0})
-        self.assertAlmostEqual(scores["cpu"], 0.5, places=2)
-        self.assertAlmostEqual(scores["ram"], 0.5, places=2)
+        assert scores["cpu"] == pytest.approx(0.5, abs=1e-2)
+        assert scores["ram"] == pytest.approx(0.5, abs=1e-2)
 
-        # Single feature scoring
+        # Single feature scoring.
         cpu_score = w.score(20.0, feature="cpu")
-        self.assertAlmostEqual(cpu_score, 0.5, places=2)
+        assert cpu_score == pytest.approx(0.5, abs=1e-2)
 
-        # Score does not mutate count or mean
-        self.assertEqual(w.count, 3)
-        self.assertEqual(w.mean["cpu"], 20.0)
-
-
-if __name__ == "__main__":
-    unittest.main()
+        # Score does not mutate count or mean.
+        assert w.count == 3
+        assert w.mean["cpu"] == 20.0
