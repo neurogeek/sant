@@ -3,7 +3,6 @@
 from datetime import datetime, timedelta
 import time
 from types import ModuleType
-from unittest.mock import patch
 
 from sant_server import SANT_Server
 from santlib.config.server_config import NotificationManagerConfig
@@ -53,7 +52,7 @@ def _make_config(
 
 
 class TestNotificationManager:
-    """Test suite for NotificationManager queuing, batching, SMTP dispatch, and lifecycle."""
+    """Test suite for NotificationManager queuing, batching, simulated email dispatch, and lifecycle."""
 
     def test_alert_only_filters_non_alerts(self):
         """Verifies that alert_only=True ignores non-alerts and alert_only=False enqueues all."""
@@ -73,82 +72,47 @@ class TestNotificationManager:
         nm.enqueue_alert(_make_resp(alert=False, culprit="info"))
         assert len(nm.pending_alerts) == 2
 
-    @patch("santlib.notification_manager.smtplib.SMTP")
-    def test_batch_size_triggers_immediate_smtp_flush(self, mock_smtp_cls):
-        """Verifies that reaching batch_size immediately sends an SMTP email."""
+    def test_batch_size_triggers_immediate_flush(self, capsys):
+        """Verifies that reaching batch_size immediately prints the simulated email."""
         cfg = _make_config(
             alert_only=True,
             emails=["admin@example.com", "soc@example.com"],
             batch_size=3,
             batch_time=60,
-            smtp_host="mail.example.com",
-            smtp_port=587,
-            smtp_username="sant-user",
-            smtp_password="secret",
-            smtp_use_tls=True,
             sender_email="alerts@example.com",
         )
         nm = NotificationManager(cfg)
-        mock_smtp = mock_smtp_cls.return_value.__enter__.return_value
 
         nm.enqueue_alert(_make_resp(alert=True, culprit="proc1"))
         nm.enqueue_alert(_make_resp(alert=True, culprit="proc2"))
         assert len(nm.pending_alerts) == 2
-        mock_smtp.send_message.assert_not_called()
+        assert capsys.readouterr().out == ""
 
-        # Third alert hits batch_size and triggers SMTP dispatch.
+        # Third alert hits batch_size and triggers simulated email dispatch.
         nm.enqueue_alert(_make_resp(alert=True, culprit="proc3"))
 
         assert len(nm.pending_alerts) == 0
-        mock_smtp_cls.assert_called_once_with("mail.example.com", 587)
-        mock_smtp.starttls.assert_called_once()
-        mock_smtp.login.assert_called_once_with("sant-user", "secret")
-        mock_smtp.send_message.assert_called_once()
+        output = capsys.readouterr().out
+        assert "Simulated Alert Notification Email" in output
+        assert "From:    alerts@example.com" in output
+        assert "To:      admin@example.com, soc@example.com" in output
+        assert "3 event(s)" in output
+        assert "proc1" in output
+        assert "proc2" in output
+        assert "proc3" in output
 
-        sent_msg = mock_smtp.send_message.call_args[0][0]
-        assert sent_msg["From"] == "alerts@example.com"
-        assert sent_msg["To"] == "admin@example.com, soc@example.com"
-        assert "3 event(s)" in sent_msg["Subject"]
-        body = sent_msg.get_content()
-        assert "proc1" in body
-        assert "proc2" in body
-        assert "proc3" in body
-
-    @patch("santlib.notification_manager.smtplib.SMTP")
-    def test_send_notifications_without_tls_or_auth(self, mock_smtp_cls):
-        """Verifies that TLS and login are skipped when disabled or unset."""
-        cfg = _make_config(
-            emails=["ops@example.com"],
-            smtp_host="localhost",
-            smtp_port=25,
-            smtp_username=None,
-            smtp_password=None,
-            smtp_use_tls=False,
-        )
+    def test_send_notifications_skips_when_no_emails(self, capsys):
+        """Verifies that missing recipient emails logs an error and skips dispatch."""
+        cfg = _make_config(emails=[])
         nm = NotificationManager(cfg)
-        mock_smtp = mock_smtp_cls.return_value.__enter__.return_value
 
         nm.send_notifications([_make_resp(alert=True, culprit="disk")])
 
-        mock_smtp_cls.assert_called_once_with("localhost", 25)
-        mock_smtp.starttls.assert_not_called()
-        mock_smtp.login.assert_not_called()
-        mock_smtp.send_message.assert_called_once()
+        captured = capsys.readouterr()
+        assert captured.out == ""
+        assert "No notification emails configured" in captured.err
 
-    @patch("santlib.notification_manager.smtplib.SMTP", side_effect=OSError("Connection refused"))
-    def test_send_notifications_logs_smtp_errors(self, mock_smtp_cls, capsys):
-        """Verifies that SMTP errors are logged cleanly without crashing."""
-        cfg = _make_config(emails=["ops@example.com"])
-        nm = NotificationManager(cfg)
-
-        nm.send_notifications([_make_resp(alert=True, culprit="net")])
-
-        err_output = capsys.readouterr().err
-        assert "Failed to send alert notification email" in err_output
-        assert "Connection refused" in err_output
-
-    @patch("santlib.notification_manager.smtplib.SMTP")
-    def test_batch_time_flushes_partial_batch(self, mock_smtp_cls):
+    def test_batch_time_flushes_partial_batch(self, capsys):
         """Verifies that elapsed batch_time flushes queued alerts before reaching batch_size."""
         cfg = _make_config(
             alert_only=True,
@@ -157,7 +121,6 @@ class TestNotificationManager:
             batch_time=1,
         )
         nm = NotificationManager(cfg)
-        mock_smtp = mock_smtp_cls.return_value.__enter__.return_value
         nm.start()
         try:
             nm.enqueue_alert(_make_resp(alert=True, culprit="delayed_alert"))
@@ -167,15 +130,13 @@ class TestNotificationManager:
             time.sleep(1.3)
 
             assert len(nm.pending_alerts) == 0
-            mock_smtp.send_message.assert_called_once()
-            sent_msg = mock_smtp.send_message.call_args[0][0]
-            assert sent_msg["To"] == "oncall@example.com"
-            assert "delayed_alert" in sent_msg.get_content()
+            output = capsys.readouterr().out
+            assert "To:      oncall@example.com" in output
+            assert "delayed_alert" in output
         finally:
             nm.stop()
 
-    @patch("santlib.notification_manager.smtplib.SMTP")
-    def test_start_stop_and_reload(self, mock_smtp_cls):
+    def test_start_stop_and_reload(self, capsys):
         """Verifies start(), stop() flushing remaining alerts, and reload() updating settings."""
         cfg = _make_config(
             alert_only=True,
@@ -184,7 +145,6 @@ class TestNotificationManager:
             batch_time=60,
         )
         nm = NotificationManager(cfg)
-        mock_smtp = mock_smtp_cls.return_value.__enter__.return_value
         assert nm.running is False
 
         nm.start()
@@ -207,7 +167,7 @@ class TestNotificationManager:
         assert nm.smtp_host == "smtp.updated.local"
         assert nm.smtp_port == 2525
 
-        # Enqueue one item and verify stop() flushes it via SMTP.
+        # Enqueue one item and verify stop() flushes and prints the simulated email.
         nm.enqueue_alert(_make_resp(alert=True, culprit="shutdown_alert"))
         assert len(nm.pending_alerts) == 1
 
@@ -215,10 +175,9 @@ class TestNotificationManager:
 
         assert nm.running is False
         assert len(nm.pending_alerts) == 0
-        mock_smtp_cls.assert_called_once_with("smtp.updated.local", 2525)
-        mock_smtp.send_message.assert_called_once()
-        sent_msg = mock_smtp.send_message.call_args[0][0]
-        assert sent_msg["To"] == "updated@example.com"
+        output = capsys.readouterr().out
+        assert "To:      updated@example.com" in output
+        assert "shutdown_alert" in output
 
     def test_server_integration_lifecycle_and_enqueue(self):
         """Verifies SANT_Server composes, starts, enqueues to, and stops notification_manager."""
