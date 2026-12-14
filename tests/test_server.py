@@ -471,3 +471,44 @@ class TestServerAsyncClient:
             assert "at least 60 telemetry events" in response_text
         finally:
             server.stop()
+
+    def test_handle_client_status_and_reload_endpoints(self, tmp_path):
+        """Verifies GET /status reports plugin modes and POST /reload loads swapped checkpoints."""
+        temp_dir = str(tmp_path)
+        server = SANT_Server(config=_make_server_config(kb_path=temp_dir))
+        server.initialize()
+        try:
+            async def _send_raw(request_bytes: bytes) -> dict:
+                reader = asyncio.StreamReader()
+                reader.feed_data(request_bytes)
+                reader.feed_eof()
+                writer = _MockWriter()
+                await server.handle_client(reader, writer)
+                raw = writer.data.decode("utf-8")
+                assert "200 OK" in raw
+                return json.loads(raw.split("\r\n\r\n", 1)[1])
+
+            # Initial GET /status should show global OS allowlist and no host plugins.
+            status_before = asyncio.run(
+                _send_raw(b"GET /status HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            )
+            assert status_before["status"] == "ok"
+            assert len(status_before["global_plugins"]) == 1
+            assert status_before["host_plugins"] == {}
+
+            # Save a pre-trained DETECTING checkpoint for demo-host in the KB directory.
+            detector = ProcessAllowlistDetector(host_name="demo-host")
+            detector.kb_path = temp_dir
+            detector.lock_for_detection()
+            detector.save_checkpoint()
+
+            # Trigger POST /reload and verify demo-host is now loaded in DETECTING mode.
+            reload_resp = asyncio.run(
+                _send_raw(b"POST /reload HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 0\r\n\r\n")
+            )
+            assert reload_resp["status"] == "ok"
+            assert reload_resp["message"] == "Plugins reloaded successfully"
+            assert "demo-host" in reload_resp["host_plugins"]
+            assert reload_resp["host_plugins"]["demo-host"][0]["mode"] == "DETECTING"
+        finally:
+            server.stop()
