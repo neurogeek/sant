@@ -253,6 +253,13 @@ class SANT_Server:
                         if host not in self.host_plugins:
                             self.host_plugins[host] = []
                         self.host_plugins[host].append(plugin_instance)
+                        mode_str = plugin_base.operating_mode_to_string(
+                            plugin_instance.get_operating_mode()
+                        )
+                        print(
+                            f"Loaded checkpoint for host '{host}' plugin '{name}' "
+                            f"(v{live_version}, mode={mode_str}) from '{ckpt_path}'."
+                        )
                     else:
                         other_ckpts = [f for f in os.listdir(host_dir) if f.endswith(".ckpt")]
                         if other_ckpts:
@@ -261,6 +268,30 @@ class SANT_Server:
                                 f"not found in '{host_dir}'. Existing checkpoints {other_ckpts} "
                                 f"will not be loaded (no fallback)."
                             )
+
+    def get_status(self) -> Dict[str, Any]:
+        """Returns a summary of loaded global plugins, host plugins, and pending alerts.
+
+        Returns:
+            Dictionary with global plugins, per-host plugins and modes, and pending alert count.
+        """
+        def _describe(plugin: plugin_base.SANT_Plugin) -> Dict[str, Any]:
+            return {
+                "name": plugin.get_name(),
+                "version": plugin.get_version(),
+                "mode": plugin_base.operating_mode_to_string(plugin.get_operating_mode()),
+            }
+
+        return {
+            "status": "ok",
+            "kb_path": self.kb_path,
+            "global_plugins": [_describe(p) for p in self.global_plugins],
+            "host_plugins": {
+                host: [_describe(p) for p in plugins]
+                for host, plugins in self.host_plugins.items()
+            },
+            "pending_alerts": len(self.notification_manager.pending_alerts),
+        }
 
     def reload_plugins(self) -> None:
         """Reloads all plugins and triggers reloading of all plugin checkpoints.
@@ -438,6 +469,10 @@ class SANT_Server:
                     instance = self._create_host_plugin(plugin_mod, target_host)
                     if instance is not None:
                         self.host_plugins.setdefault(target_host, []).append(instance)
+                        print(
+                            f"Initialized new host plugin '{instance.get_name()}' for host "
+                            f"'{target_host}' in LEARNING mode."
+                        )
 
         # Retrieve all applicable global and host-specific plugins.
         target_plugins = self.get_plugins_for_host(target_host)
@@ -505,7 +540,34 @@ class SANT_Server:
                 body_data.extend(chunk)
                 remaining = content_length - len(body_data)
 
-            if method == "POST":
+            if method == "GET" and path == "/status":
+                # Return current plugin inventory, operating modes, and alert queue size.
+                response_content = json.dumps(self.get_status())
+                response = (
+                    "HTTP/1.1 200 OK\r\n"
+                    "Content-Type: application/json\r\n"
+                    f"Content-Length: {len(response_content)}\r\n"
+                    "Connection: close\r\n\r\n"
+                    f"{response_content}"
+                )
+                writer.write(response.encode("utf-8"))
+                await writer.drain()
+            elif method == "POST" and path == "/reload":
+                # Reload plugin configuration and checkpoints from the knowledge base.
+                self.reload_plugins()
+                status_payload = self.get_status()
+                status_payload["message"] = "Plugins reloaded successfully"
+                response_content = json.dumps(status_payload)
+                response = (
+                    "HTTP/1.1 200 OK\r\n"
+                    "Content-Type: application/json\r\n"
+                    f"Content-Length: {len(response_content)}\r\n"
+                    "Connection: close\r\n\r\n"
+                    f"{response_content}"
+                )
+                writer.write(response.encode("utf-8"))
+                await writer.drain()
+            elif method == "POST":
                 json_text = body_data.decode("utf-8")
                 payload = json.loads(json_text) if json_text else {}
 
