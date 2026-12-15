@@ -80,7 +80,7 @@ $$z_j = \frac{x_j - \mu_j}{\sqrt{\max(\sigma_j^2, \varepsilon)}}, \quad u_j = \f
 - **What Half-Space Trees Are**: An unsupervised, streaming ensemble of random binary space-partitioning trees ($T = 50$ trees, max depth $h = 8 \implies 2^8 = 256$ leaves per tree) defined over the unit hypercube $[0, 1]^{16}$. Unlike batch Isolation Forests, split axes and cutpoints are chosen randomly at initialization and never rebuilt; instead, each tree tracks **mass** (observation counts per node) across a sliding reference window (`window_size = 1440`, i.e., 24 hours). Normal operating regimes accumulate high node mass, whereas anomalies fall into sparse, low-mass leaves and receive high anomaly scores in $[0, 1]$.
 - **Warm-Up & Threshold Locking**:
   - In `LEARNING` mode, each normalized vector is scored against prior reference mass *before* calling `learn_one()`.
-  - Once warm-up completes ($2 \times \text{window\_size}$ batches so reference mass is populated), baseline anomaly scores are collected.
+  - Once warm-up completes ( $2 \times \text{window\_size}$ batches so reference mass is populated), baseline anomaly scores are collected.
   - Calling `lock_for_detection()` freezes both the Welford normalizer and tree mass and sets a non-parametric **empirical quantile threshold** $\tau$ at the **98th percentile** of post-warmup baseline scores.
 
 ### Classification, Debouncing & Root-Cause Attribution (`DETECTING` Mode)
@@ -88,4 +88,6 @@ $$z_j = \frac{x_j - \mu_j}{\sqrt{\max(\sigma_j^2, \varepsilon)}}, \quad u_j = \f
 - **Persistence Filter**: To suppress transient single-minute noise spikes, an alert fires only after `persist_batches = 2` consecutive outlier batches.
 - **Root-Cause Attribution**: When an alert triggers, the culprit is attributed to the non-calendar metric feature exhibiting the largest standardized deviation (absolute z-score) from its learned baseline:
 
-$$\text{culprit} = \arg\max_{f \notin \{\text{hour\_sin}, \text{hour\_cos}, \text{is\_weekend}\}} \frac{|x_f - \mu_f|}{\sqrt{\max(\sigma_f^2, \varepsilon)}}$$
+$$
+\text{culprit} = \arg\max_{f \notin \{\text{hour\_sin}, \text{hour\_cos}, \text{is\_weekend}\}} \frac{|x_f - \mu_f|}{\sqrt{\max(\sigma_f^2, \varepsilon)}}
+$$
