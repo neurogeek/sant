@@ -138,6 +138,10 @@ class ScalarWelfordNormalizer(WelfordNormalizer):
         """Returns the running standard deviation."""
         return float(np.sqrt(max(self.var, self.eps)))
 
+    def __str__(self) -> str:
+        """Returns a human-readable summary of the normalizer statistics."""
+        return f"ScalarWelfordNormalizer(count={self.count}, mean={self.mean:.4f}, std={self.std:.4f})"
+
     def __repr__(self) -> str:
         return f"ScalarWelfordNormalizer(count={self.count}, mean={self.mean}, var={self.var})"
 
