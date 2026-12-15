@@ -2,7 +2,7 @@
 
 This document summarizes the internal design, data structures, and statistical methods behind each anomaly detection plugin in **SANT (Systems & Network Telemetry)**.
 
-![SANT Detection Plugins](demo/sant_plugins_diagram.png)
+![SANT Detection Plugins](../../demo/sant_plugins_diagram.png)
 
 All plugins subclass `SANT_Plugin` (`santlib/plugins/plugin_base.py`), accept 60-event telemetry batches via `ingest_batch(batch)`, and return standardized `SANT_Plugin_Resp` objects containing `status`, `alert`, `anomaly_score`, `threshold`, and `culprit`.
 

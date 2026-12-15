@@ -1,4 +1,128 @@
-# Systems Agnostic Network Tool (SANT) Client
+# Systems Agnostic Network Tool (SANT)
+
+SANT is a cross-platform security monitoring and telemetry application that continuously collects and analyzes host performance, OS metadata, running processes, and network activity. By leveraging OS-agnostic Python libraries to gather system metrics, SANT establishes normal runtime baselines and detects anomalies that may signal operational issues or malicious activity.
+
+SANT follows a baseline-and-detect approach: it first learns typical host and process behavior during a learning phase, then compares incoming live telemetry against that frozen baseline to identify deviations. When unexpected telemetry or behavioral deviations are detected, a configurable alerting pipeline notifies operators with the anomaly details and likely root cause.
+
+## Table of Contents
+
+- [System Architecture](#system-architecture)
+- [Install](#install)
+- [How to run SANT](#how-to-run-sant)
+- [SANT Client](#sant-client)
+- [SANT Server](#sant-server)
+- [Detection Plugins](#detection-plugins)
+- [Tests](#tests)
+
+## System Architecture
+
+![SANT Architecture Overview](demo/sant_architecture.png)
+
+SANT follows a modular client–server pipeline:
+
+- **Client Layer (`sant_client.py`)**: Collects host telemetry (`CPU`, `RAM`, `process_list`, and `os` metadata) in 60-second batches (or replays pre-recorded / simulated batches) and delivers them over HTTP (`POST /events`).
+- **SANT Server (`sant_server.py`)**: Receives and validates telemetry batches, loads configuration from `santlib/config/server_config.py`, manages plugin lifecycles (`GET /status`, `POST /reload`), and persists/restores versioned models and allowlists in the Knowledge Base (`config/KB/`).
+- **Detection Plugins (`santlib/plugins/`)**: Global static detectors (`OSAllowlistDetector`) and per-host behavioral/ML detectors (`ProcessAllowlistDetector`, `ComputeAnomalyDetector`) that learn baselines in `LEARNING` mode and emit standardized `SANT_Plugin_Resp` alerts in `DETECTING` mode.
+- **Alerting Layer (`santlib/notification_manager.py`)**: Filters, queues, and batches triggered alerts by `batch_size` or `batch_time` before dispatching alert notifications to operators.
+
+## Install
+
+**Prerequisites**: Python 3.12–3.14 and Git.
+
+Clone the repository and move into the project root:
+
+```bash
+git clone https://github.com/neurogeek/sant.git
+cd sant
+```
+
+Create a virtual environment and install dependencies from the repository root:
+
+**Linux / macOS:**
+
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install --upgrade pip
+python -m pip install -r requirements.txt
+```
+
+**Windows (PowerShell):**
+
+```powershell
+python -m venv .venv
+.venv\Scripts\Activate.ps1
+python -m pip install --upgrade pip
+python -m pip install -r requirements.txt
+```
+
+SANT runs without administrator privileges; individual metrics depend on OS
+support and permissions. Unavailable or denied metrics are reported clearly.
+
+**Optional — Test & Notebook dependencies:**
+
+```bash
+# Install pytest to run the automated test suite.
+python -m pip install -r requirements-dev.txt
+
+# Install Jupyter if you want to run demo/sant_presentation.ipynb locally.
+python -m pip install jupyter
+```
+
+**Verify installation:**
+
+```bash
+python sant_client.py --once
+python -m pytest -q
+```
+
+## How to run SANT
+
+There are two main ways to run SANT: interactively via the presentation notebook, or manually by running the server and client processes in separate terminals.
+
+### Option 1: Interactive Notebook (`demo/sant_presentation.ipynb`)
+
+The fastest way to see the full SANT lifecycle end-to-end is to open [`demo/sant_presentation.ipynb`](demo/sant_presentation.ipynb) in Jupyter or Google Colab:
+
+```bash
+jupyter notebook demo/sant_presentation.ipynb
+```
+
+Running the notebook top-to-bottom walks through how each plugin works, pre-trains host models, launches a live `SANT_Server`, sends a client telemetry batch, hot-reloads the pre-trained checkpoints via `POST /reload`, replays pre-recorded anomaly batches to trigger alerts and simulated email notifications, and runs the full `pytest` suite.
+
+### Option 2: Run the Server and Client Manually
+
+Start the SANT server in one terminal (default: `http://127.0.0.1:8456`, configured in `santlib/config/server_config.py`):
+
+```bash
+python sant_server.py
+```
+
+In a second terminal, send a 60-event telemetry batch from the client and inspect the server's loaded plugins:
+
+```bash
+python sant_client.py --batch --server-host 127.0.0.1 --server-port 8456
+curl -s http://127.0.0.1:8456/status
+```
+
+> **Note on plugin learning and pre-training for testing:**
+> When a host sends telemetry for the first time, host-specific plugins (`ProcessAllowlistDetector` and `ComputeAnomalyDetector`) are initialized automatically in **`LEARNING`** mode and accumulate baseline behavior without firing alerts (only the static global `OSAllowlistDetector` alerts immediately).
+>
+> If you are running SANT for testing or demonstrations and want to observe alerts right away, pre-train the host plugins first, copy the checkpoints into `config/KB/`, hot-reload the server, and replay pre-recorded anomaly batches:
+>
+> ```bash
+> # 1. Pre-train host checkpoints (staged in demo/pretrained_kb/) and generate test batches.
+> python demo/pretrain_plugins.py --host demo-host
+>
+> # 2. Copy pre-trained checkpoints into the server's Knowledge Base and hot-reload.
+> cp -r demo/pretrained_kb/* config/KB/
+> curl -s -X POST http://127.0.0.1:8456/reload
+>
+> # 3. Replay pre-recorded normal and anomalous batches to trigger plugin alerts.
+> python demo/replay_batches.py demo/recorded_batches/*.json
+> ```
+
+## SANT Client
 
 SANT collects a host baseline and displays live CPU, memory, storage and network
 metrics in the console. The terminal dashboard updates existing values as new
@@ -7,21 +131,7 @@ Full process inventories and raw socket lists are disabled by default to keep
 memory use low. Monitoring runs in the terminal and stays local by default;
 HTTP event delivery can be enabled explicitly. Python 3.12-3.14 is supported.
 
-## Install
-
-Run from the repository root:
-
-```powershell
-python -m venv .venv
-.venv\Scripts\Activate.ps1
-python -m pip install -r requirements.txt
-```
-
-On Linux/macOS, activate with `source .venv/bin/activate`. SANT runs without
-administrator privileges; individual metrics depend on OS support and
-permissions. Unavailable or denied metrics are reported clearly.
-
-## View live metrics
+### View live metrics
 
 ```powershell
 python sant_client.py
@@ -48,7 +158,7 @@ prints readable status lines. `--json` selects JSON lines for tools, and
 `--quiet` suppresses local event output. Warnings and errors can still appear
 on standard error. No telemetry history is retained by the dashboard.
 
-## Inspect one baseline
+### Inspect one baseline
 
 ```powershell
 python sant_client.py --once
@@ -74,7 +184,7 @@ Baseline mode always stays local, even when a server is configured. Immediate
 CPU utilization can be zero before sufficient sampling time has elapsed; use
 monitoring mode to observe utilization over time.
 
-## Top network processes
+### Top network processes
 
 Live mode lists up to five process names, PIDs, and total/TCP/UDP socket counts
 by default. The list refreshes every ten seconds, using `connection_interval`.
@@ -102,7 +212,7 @@ baseline and does not collect this list.
 terminals, the dashboard clips rows to fit; JSON and plain output include the
 full selected ranking.
 
-## Optional inventories
+### Optional inventories
 
 Resource/interface counters and the compact network-process ranking are
 collected by default. To include full process and socket inventories:
@@ -120,7 +230,7 @@ the network-process list. The human dashboard shows inventory counts; add
 python sant_client.py --duration 10 --include-processes --include-connections --json
 ```
 
-## Telemetry batches and replay
+### Telemetry batches and replay
 
 Batch mode collects 60 one-second snapshots for the server's detectors. Each
 event contains `host`, a UTC `timestamp`, CPU and memory percentages in `cpu`
@@ -174,10 +284,10 @@ for batch in iter_telemetry_batches(replay=events):
 
 Calling `next(iter_telemetry_batches())` collects one live batch. The legacy
 `generate_telemetry_batch()` helper returns one batch as a list. The notebook
-[`sant_demo.ipynb`](sant_demo.ipynb) includes the replay-and-print example before
-the detector training sections.
+[`demo/sant_presentation.ipynb`](demo/sant_presentation.ipynb) walks through
+plugin training, live client–server batching, and pre-recorded telemetry replay.
 
-## Command-line reference
+### Command-line reference
 
 Run `python sant_client.py --help` to display usage. Available options are:
 
@@ -191,6 +301,7 @@ Run `python sant_client.py --help` to display usage. Available options are:
 | `--print-batch` | Collect or replay batches and print JSON instead of sending. |
 | `--replay PATH` | Read a flat JSON event array and replay complete 60-event batches. |
 | `--batch-size N` | Set the batch size; the CLI requires 60 for detector compatibility. |
+| `--host-name HOST_NAME` | Override the `host` identifier attached to generated telemetry batches. |
 | `--duration SECONDS` | Stop monitoring after a finite, positive number of seconds; fractions are allowed. |
 | `--include-processes` | Enable full process inventories during monitoring. |
 | `--include-connections` | Enable full socket inventories during monitoring. |
@@ -210,7 +321,7 @@ with `--batch` or `--replay`; it is mutually exclusive with `--json` and
 exclusive. Invalid options and configuration are rejected before collection
 starts. In batch and replay modes, `--offline` prints locally without sending.
 
-## Optional server delivery
+### Optional server delivery
 
 The default `server_host` is `null`, so monitoring requires no server. To send
 structured events to a compatible HTTP endpoint while keeping local output:
@@ -236,7 +347,7 @@ attempts per event and a 0.1-second retry backoff. Delivery failures are
 reported and monitoring continues. Failed deliveries are not saved for later
 replay. `--once` collects its local baseline without starting HTTP delivery.
 
-## Configuration and memory use
+### Configuration and memory use
 
 Pass `--config config/client.json` to load the supplied configuration:
 
@@ -308,7 +419,7 @@ Monitoring reports SANT's own resident memory, CPU usage, collector durations,
 queue depth and dropped-event count where supported. These are observations,
 not performance guarantees; measure the client on the target computer.
 
-## Structured data and architecture
+### Structured data and architecture
 
 JSON mode emits one event per line with `schema_version` set to `"1.0"`, plus
 `event_type`, UTC `timestamp`, `host_id`, `source`, `kind`, `data`, and `units`.
@@ -343,7 +454,9 @@ are handled conservatively. Thresholds emit transition and recovery events.
 orchestrates the collector ports in `santlib/ports.py`; common adapters live in
 `santlib/collectors.py`. `santlib/console.py` formats live metrics and reports, and
 `santlib/events.py` defines structured telemetry and change events with strict
-serialization. Collectors, clock and output can be injected. The client
+serialization. `santlib/telemetry.py` implements flat 60-event detector batch
+collection and replay (`collect_telemetry_snapshot`, `iter_telemetry_batches`, and
+`print_telemetry_batch`). Collectors, clock and output can be injected. The client
 schedules resource samples separately from expensive inventories to keep fast
 measurements responsive.
 
@@ -355,6 +468,110 @@ when process monitoring is enabled.
 Automatic OS login-event collection explicitly reports unsupported. The client
 does not collect account credentials, command lines, environments, MAC
 addresses or packet payloads.
+
+## SANT Server
+
+`sant_server.py` runs an asynchronous TCP/HTTP server (`SANT_Server`) that
+ingests 60-event telemetry batches from SANT clients, routes them through
+configured anomaly detection plugins, manages per-host plugin lifecycles and
+checkpoints, and dispatches batched alerts via `NotificationManager`. Its
+supporting components live in `santlib/config/server_config.py` (configuration
+dataclasses), `santlib/notification_manager.py` (alert queuing and batching),
+`santlib/welford.py` (online statistics), and `santlib/plugins/` (detection
+plugins).
+
+### Running the server
+
+```bash
+python sant_server.py
+```
+
+`sant_server.py` does not require command-line flags; all runtime settings are
+loaded from `santlib/config/server_config.py` (binding to `0.0.0.0:8456` by
+default). Press `Ctrl+C` to stop the server cleanly — shutdown invokes
+`server.stop()`, stopping the `NotificationManager` background thread and
+flushing any remaining queued alerts.
+
+### HTTP API endpoints
+
+| Method & Path | Behavior |
+| --- | --- |
+| `POST /events` | Accepts a JSON list of at least 60 telemetry event objects (or an object wrapping `"batch"` / `"events"`), validates the batch, initializes missing host plugins in `LEARNING` mode, executes all applicable global and host plugins, enqueues responses into `NotificationManager`, and returns `200 OK` JSON (`status`, `batch_size`, `responses`, `pending_alerts`). Returns `400 Bad Request` when validation fails and `fail_on_invalid_batch=True`. |
+| `GET /status` | Returns `200 OK` JSON with `kb_path`, loaded `global_plugins`, per-host `host_plugins` (each plugin's `name`, `version`, and operating `mode`: `LEARNING` or `DETECTING`), and `pending_alerts` count. |
+| `POST /reload` | Re-validates `SANT_PLUGINS` and reloads all version-matching global and host checkpoints from the Knowledge Base live without restarting the server, returning the updated status JSON. |
+
+Unsupported HTTP methods return `405 Method Not Allowed`.
+
+### Server configuration (`santlib/config/server_config.py`)
+
+Server settings are defined via two dataclasses and a plugin list in
+[`santlib/config/server_config.py`](santlib/config/server_config.py):
+
+**`SERVER = ServerConfig(...)`**
+
+| Field | Default | Description |
+| --- | --- | --- |
+| `address` | `"0.0.0.0"` | Network interface address the TCP server binds to. |
+| `port` | `8456` | TCP port used for client telemetry ingestion and control requests. |
+| `knowledge_base_dir_path` | `"config/KB"` | Root directory for allowlists and serialized plugin checkpoints. |
+| `fail_on_invalid_batch` | `False` | When `True`, raises an error (HTTP `400`) on invalid batches; when `False`, logs the error and skips the batch. |
+| `fail_on_invalid_plugins` | `False` | When `True`, raises `InvalidPluginError` on plugins missing required metadata; when `False`, logs and skips them. |
+
+**`NOTIFICATION_MANAGER = NotificationManagerConfig(...)`**
+
+| Field | Default | Description |
+| --- | --- | --- |
+| `alert_only` | `True` | When `True`, only responses with `alert=True` are enqueued for notification. |
+| `emails` | `[]` | List of recipient email addresses for batched alert notifications. |
+| `batch_size` | `10` | Number of queued notifications that triggers an immediate flush. |
+| `batch_time` | `60` | Maximum seconds to wait before flushing a partially filled queue. |
+| `sender_email` | `"sant-alerts@localhost"` | Sender address placed in the `From` header of alert notifications. |
+| `smtp_*` | `localhost:587`, TLS `True` | Optional SMTP relay parameters (`smtp_host`, `smtp_port`, `smtp_username`, `smtp_password`, `smtp_use_tls`). |
+
+> **Note on email dispatch**: `NotificationManager` (`santlib/notification_manager.py`) currently simulates email delivery by formatting an `EmailMessage` and printing it to the console, since most external SMTP servers require authentication.
+
+**`SANT_PLUGINS`**: Ordered list of enabled plugin modules (`compute`, `process_allowlist`, `os_allowlist`) validated and loaded during `server.initialize()` and `server.reload_plugins()`.
+
+### Knowledge Base (`config/KB/`)
+
+The Knowledge Base directory (`SERVER.knowledge_base_dir_path`, default
+`config/KB`) stores static plugin inputs and versioned model checkpoints:
+
+```text
+config/KB/
+├── os_allowlist_detector/
+│   ├── allowlist.txt                   # Authorized OS entries (Name|Version|Architecture).
+│   └── global/
+│       └── model_<version>.ckpt        # Optional global checkpoint.
+├── process_allowlist_detector/
+│   └── <host_name>/
+│       └── model_<version>.ckpt        # Per-host trained ProcessAllowlistDetector.
+└── compute_anomaly_detector/
+    └── <host_name>/
+        └── model_<version>.ckpt        # Per-host trained ComputeAnomalyDetector.
+```
+
+- **Global vs. host scope**: Global plugins store checkpoints under `global/`; host-specific plugins store isolated checkpoints under `<host_name>/`.
+- **Strict version matching**: During startup and `POST /reload`, only checkpoints whose filename matches the live plugin's `SANT_MODULE_VERSION` (`model_<version>.ckpt`) are loaded. Older or mismatched checkpoints are never loaded as a fallback; a warning is logged instead.
+
+## Detection Plugins
+
+![SANT Detection Plugins](demo/sant_plugins_diagram.png)
+
+All detection plugins inherit from `SANT_Plugin` (`santlib/plugins/plugin_base.py`),
+ingest 60-event batches via `ingest_batch(batch)`, and return standardized
+`SANT_Plugin_Resp` objects (`status`, `alert`, `anomaly_score`, `threshold`,
+`culprit`). Behavioral plugins follow a two-phase lifecycle: **`LEARNING`**
+(building host baselines without firing alerts) → `lock_for_detection()` →
+**`DETECTING`** (read-only scoring against frozen baselines).
+
+SANT ships with three built-in plugins:
+
+- **OS Allowlist Detector (`santlib/plugins/os_allowlist.py`)** — `GLOBAL`, static (always `DETECTING`). Validates OS metadata against approved `Name|Version|Architecture` entries in `allowlist.txt` and immediately alerts on unknown or malformed operating systems.
+- **Process Allowlist Detector (`santlib/plugins/process_allowlist.py`)** — `HOST` (`LEARNING` → `DETECTING`). Learns each host's allowed executables and a 168-bucket (`7 days × 24 hours`) Welford frequency distribution per process to catch both unseen binaries and known processes running at unusual days or hours.
+- **Compute Anomaly Detector (`santlib/plugins/compute.py`)** — `HOST` (`LEARNING` → `DETECTING`). Extracts 16 statistical, OLS slope, ratio, and cyclical time features per 60-second window, normalizes them online via multivariate Welford + logistic sigmoid, and scores them with River Half-Space Trees (`persist_batches=2`) with z-score root-cause attribution.
+
+For full mathematical details, feature definitions, and statistical internals of each plugin, see [`santlib/plugins/README.md`](santlib/plugins/README.md).
 
 ## Tests
 
@@ -370,3 +587,11 @@ calculations, event round trips, network-process ranking, process and threshold
 changes, queue behavior, memory retention and worker cleanup. Tests do not open
 listening sockets or make real network connections, and need no admin rights
 or particular hardware.
+
+The repository's `pytest` suite (`tests/`) also includes unit and integration
+tests for `SANT_Server` (plugin validation, checkpoint persistence, batch
+ingestion, `GET /status`, and `POST /reload`), `NotificationManager` (filtering,
+`batch_size` and `batch_time` flushing, and lifecycle management), Welford
+normalizers, and all three detection plugins (`OSAllowlistDetector`,
+`ProcessAllowlistDetector`, and `ComputeAnomalyDetector`) using
+`tests/client_simulator.py`.
