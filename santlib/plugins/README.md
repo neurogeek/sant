@@ -89,5 +89,5 @@ $$z_j = \frac{x_j - \mu_j}{\sqrt{\max(\sigma_j^2, \varepsilon)}}, \quad u_j = \f
 - **Root-Cause Attribution**: When an alert triggers, the culprit is attributed to the non-calendar metric feature exhibiting the largest standardized deviation (absolute z-score) from its learned baseline:
 
 $$
-\text{culprit} = \arg\max_{f \notin \{\text{hour\_sin}, \text{hour\_cos}, \text{is\_weekend}\}} \frac{|x\\_f - \mu_f|}{\sqrt{\max(\sigma_f^2, \varepsilon)}}
+\text{culprit} = \arg\max_{f \notin \{\text{hour\\_sin}, \text{hour\\_cos}, \text{is\\_weekend}\}} \frac{|x\\_f - \mu_f|}{\sqrt{\max(\sigma_f^2, \varepsilon)}}
 $$
