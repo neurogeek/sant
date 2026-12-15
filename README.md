@@ -4,8 +4,32 @@ SANT is a cross-platform security monitoring and telemetry application that cont
 
 SANT follows a baseline-and-detect approach: it first learns typical host and process behavior during a learning phase, then compares incoming live telemetry against that frozen baseline to identify deviations. When unexpected telemetry or behavioral deviations are detected, a configurable alerting pipeline notifies operators with the anomaly details and likely root cause.
 
+## Code Highlights & Requirements Map
+
+### Core Requirements
+1. **Classes & Relationships (Inheritance / Composition)**: `SANT_Plugin` → `ComputeAnomalyDetector`, `ProcessAllowlistDetector`, `OSAllowlistDetector` ([`santlib/plugins/plugin_base.py`](santlib/plugins/plugin_base.py), [`santlib/plugins/compute.py`](santlib/plugins/compute.py)); `WelfordNormalizer` → `ScalarWelfordNormalizer`, `MultivariateWelfordNormalizer` ([`santlib/welford.py`](santlib/welford.py)); `SANT_Server` composes `NotificationManager` ([`sant_server.py`](sant_server.py), [`santlib/notification_manager.py`](santlib/notification_manager.py)).
+2. **Functional Class Logic**: `ComputeAnomalyDetector.ingest_batch()` / `lock_for_detection()` ([`santlib/plugins/compute.py`](santlib/plugins/compute.py)), `ProcessAllowlistDetector.ingest_batch()` ([`santlib/plugins/process_allowlist.py`](santlib/plugins/process_allowlist.py)), and `SANT_Server.ingest_batch()` ([`sant_server.py`](sant_server.py)).
+3. **Meaningful Functions**: `sigmoid()` ([`santlib/welford.py`](santlib/welford.py)), `collect_telemetry_snapshot()` / `iter_telemetry_batches()` ([`santlib/telemetry.py`](santlib/telemetry.py)), and `send_telemetry_batch()` ([`sant_client.py`](sant_client.py)).
+4. **Advanced Python Libraries**: `numpy`, `pandas`, and `river` (`HalfSpaceTrees`) for feature extraction and streaming ML ([`santlib/plugins/compute.py`](santlib/plugins/compute.py), [`santlib/welford.py`](santlib/welford.py)); `scikit-learn` (`classification_report`) for evaluation ([`tests/test_compute.py`](tests/test_compute.py)).
+5. **Exception Handling & Pytest**: Custom exceptions (`InvalidArgumentError`, `InvalidPluginError`, `FileNotFoundError`) in [`santlib/exceptions.py`](santlib/exceptions.py), handled across [`sant_server.py`](sant_server.py) and [`santlib/plugins/os_allowlist.py`](santlib/plugins/os_allowlist.py); full `pytest` suite in [`tests/`](tests/) (e.g., [`tests/test_server.py`](tests/test_server.py), [`tests/test_welford.py`](tests/test_welford.py), [`tests/test_notification_manager.py`](tests/test_notification_manager.py)).
+6. **Data I/O**: Reading `allowlist.txt` ([`santlib/plugins/os_allowlist.py`](santlib/plugins/os_allowlist.py)), saving/loading pickled `.ckpt` models ([`santlib/plugins/plugin_base.py`](santlib/plugins/plugin_base.py), [`sant_server.py`](sant_server.py)), and reading JSON replay files ([`sant_client.py`](sant_client.py)).
+7. **Loops & Conditionals**: `for`/`while` loops and `if`/`elif`/`else` branching in `SANT_Server.handle_client()` and `load_existing_plugin_models()` ([`sant_server.py`](sant_server.py)) and `NotificationManager._monitor_loop()` ([`santlib/notification_manager.py`](santlib/notification_manager.py)).
+8. **Mutable & Immutable Types**: Mutable `list`, `dict`, `set` (`host_plugins`, `pending_alerts`, `allowlist` in [`sant_server.py`](sant_server.py), [`santlib/plugins/os_allowlist.py`](santlib/plugins/os_allowlist.py)); immutable `int`, `float`, `str`, `tuple` (`SANT_Plugin_Resp` fields and OS tuples in [`santlib/plugins/plugin_base.py`](santlib/plugins/plugin_base.py), [`santlib/plugins/os_allowlist.py`](santlib/plugins/os_allowlist.py)).
+9. **`__str__()` & Operator Overloading**: `ScalarWelfordNormalizer.__str__()` and `WelfordNormalizer.__add__()` / `__iadd__()` in [`santlib/welford.py`](santlib/welford.py) (plus `@dataclass` `__eq__` on `SANT_Plugin_Resp`).
+10. **Docstrings, Headers & Comments**: Module headers, class/function docstrings, and inline comments across [`sant_server.py`](sant_server.py), [`santlib/config/server_config.py`](santlib/config/server_config.py), [`santlib/notification_manager.py`](santlib/notification_manager.py), and [`santlib/plugins/`](santlib/plugins/).
+11. **Using `__name__`**: `if __name__ == "__main__":` guards in [`sant_server.py`](sant_server.py), [`sant_client.py`](sant_client.py), and [`demo/pretrain_plugins.py`](demo/pretrain_plugins.py).
+
+### Additional Python Features
+1. **Comprehensions**: Dict/list/set comprehensions in `SingleProcessDistribution.__init__()` ([`santlib/plugins/process_allowlist.py`](santlib/plugins/process_allowlist.py)) and `SANT_Server.get_status()` ([`sant_server.py`](sant_server.py)).
+2. **Built-in Modules**: `asyncio`, `pickle`, `json`, `threading`, `email.message`, and `os` ([`sant_server.py`](sant_server.py), [`santlib/notification_manager.py`](santlib/notification_manager.py)).
+3. **Generator Function**: `iter_telemetry_batches()` using `yield` ([`santlib/telemetry.py`](santlib/telemetry.py)).
+4. **Special Functions (`zip`, `lambda`)**: `dict(zip(self.FEATURE_NAMES, values))` ([`santlib/plugins/compute.py`](santlib/plugins/compute.py)) and `LOG_ERROR = lambda ...` ([`santlib/utils.py`](santlib/utils.py)).
+5. **Set Operations**: `required.issubset(result)` and `required - result.keys()` ([`santlib/telemetry.py`](santlib/telemetry.py)).
+6. **Decorators, `getattr()`, Closures & Queue**: `@dataclass`, `@property`, `@abstractmethod` ([`santlib/config/server_config.py`](santlib/config/server_config.py), [`santlib/welford.py`](santlib/welford.py)); `getattr()` & `_describe()` closure ([`sant_server.py`](sant_server.py)); bounded `queue.Queue` ([`santlib/client.py`](santlib/client.py)).
+
 ## Table of Contents
 
+- [Code Highlights & Requirements Map](#code-highlights--requirements-map)
 - [System Architecture](#system-architecture)
 - [Install](#install)
 - [How to run SANT](#how-to-run-sant)
