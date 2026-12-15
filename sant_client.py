@@ -187,6 +187,10 @@ def main(argv: list[str] | None = None) -> int:
         "--batch-size", type=int, default=60,
         help="Events per detector batch (must be 60)",
     )
+    parser.add_argument(
+        "--host-name", default=None,
+        help="Optional hostname override for generated telemetry batches",
+    )
     # Full inventories involve additional OS queries and can produce large
     # payloads. These switches explicitly enable them in the configuration.
     parser.add_argument(
@@ -359,6 +363,18 @@ def main(argv: list[str] | None = None) -> int:
             _enable_console_interrupts()
         for signum in (signal.SIGINT, signal.SIGTERM):
             old_handlers[signum] = signal.signal(signum, shutdown)
+        if args.batch or (args.server_host is not None and not args.once and args.duration is None):
+            # Batch mode: generate a 60-event telemetry batch and deliver it to the server.
+            target_host = args.server_host or (config.server_host if config.server_host else "127.0.0.1")
+            target_port = args.server_port or config.server_port or 8456
+            batch = generate_telemetry_batch(
+                client=client, host_name=args.host_name, count=args.batch_size
+            )
+            print(f"Generated telemetry batch of {len(batch)} events for host '{batch[0]['host']}'.")
+            result = send_telemetry_batch(batch, server_host=target_host, server_port=target_port)
+            print(f"Batch sent successfully! Server response: {result}")
+            return 0
+
         if monitoring:
             # The client starts its sampling/inventory/output workers and
             # waits for the duration or a stop request. None runs indefinitely.
