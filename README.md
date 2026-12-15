@@ -120,6 +120,63 @@ the network-process list. The human dashboard shows inventory counts; add
 python sant_client.py --duration 10 --include-processes --include-connections --json
 ```
 
+## Telemetry batches and replay
+
+Batch mode collects 60 one-second snapshots for the server's detectors. Each
+event contains `host`, a UTC `timestamp`, CPU and memory percentages in `cpu`
+and `memory`, `process_list` (distinct observed process names), and `os`
+metadata with `name`, `version`, and `architecture`. CPU, memory and the
+process list are sampled again for every event. Collection takes about one
+minute; inaccessible process names are skipped.
+
+Print a complete JSON batch locally, or send one to the server:
+
+```powershell
+python sant_client.py --print-batch
+python sant_client.py --batch --server-host 127.0.0.1 --server-port 8456
+```
+
+`--print-batch` prints instead of sending, including when a configuration file
+specifies a server. It is also useful for displaying a batch in a notebook.
+
+Replay uses supplied events instead of querying the host. Save a flat JSON
+array of events to `telemetry.json`, with one-second timestamps and a total
+length that is a multiple of 60. A 120-event array produces two 60-event
+batches. Replay preserves supplied values and timestamps and runs without
+waiting between events; an incomplete final batch is rejected.
+
+```powershell
+python sant_client.py --replay telemetry.json --print-batch
+python sant_client.py --replay telemetry.json --server-host 127.0.0.1
+```
+
+Python and notebook callers use the same generator for collection and replay:
+
+```python
+from datetime import datetime, timedelta, timezone
+from sant_client import iter_telemetry_batches, print_telemetry_batch
+
+start = datetime(2026, 12, 14, 12, 0, tzinfo=timezone.utc)
+events = [
+    {
+        "host": "demo-host",
+        "timestamp": (start + timedelta(seconds=i)).isoformat(),
+        "cpu": 95.0 if i >= 60 else 20.0,
+        "memory": 40.0,
+        "process_list": ["python", "worker"] if i >= 60 else ["python"],
+        "os": {"name": "Linux", "version": "6.6.0", "architecture": "x86_64"},
+    }
+    for i in range(120)
+]
+for batch in iter_telemetry_batches(replay=events):
+    print_telemetry_batch(batch)
+```
+
+Calling `next(iter_telemetry_batches())` collects one live batch. The legacy
+`generate_telemetry_batch()` helper returns one batch as a list. The notebook
+[`sant_demo.ipynb`](sant_demo.ipynb) includes the replay-and-print example before
+the detector training sections.
+
 ## Command-line reference
 
 Run `python sant_client.py --help` to display usage. Available options are:
@@ -130,6 +187,10 @@ Run `python sant_client.py --help` to display usage. Available options are:
 | `--config PATH` | Load a JSON client configuration file. |
 | `--monitor` | Run continuous monitoring; this is the default mode. |
 | `--once` | Print one local host baseline and exit. |
+| `--batch` | Collect and send one batch of 60 one-second telemetry events. |
+| `--print-batch` | Collect or replay batches and print JSON instead of sending. |
+| `--replay PATH` | Read a flat JSON event array and replay complete 60-event batches. |
+| `--batch-size N` | Set the batch size; the CLI requires 60 for detector compatibility. |
 | `--duration SECONDS` | Stop monitoring after a finite, positive number of seconds; fractions are allowed. |
 | `--include-processes` | Enable full process inventories during monitoring. |
 | `--include-connections` | Enable full socket inventories during monitoring. |
@@ -141,11 +202,13 @@ Run `python sant_client.py --help` to display usage. Available options are:
 | `--server-port PORT` | Set the server TCP port, from 1-65535; the default is 8456. |
 | `--offline` | Disable server delivery, overriding both configuration and `--server-host`. |
 
-`--once` cannot be combined with `--monitor`, `--duration`,
-`--include-processes`, `--include-connections`, or `--top-processes`.
-`--top-processes` and `--no-network-processes` are mutually exclusive, as are
-`--json` and `--quiet`. Invalid options and configuration are rejected before
-monitoring starts.
+`--once`, `--monitor`, `--batch`, and `--replay` are mutually exclusive.
+`--duration` applies only to monitoring. `--once` cannot be combined with
+inventory options or `--top-processes`. `--print-batch` can be used alone or
+with `--batch` or `--replay`; it is mutually exclusive with `--json` and
+`--quiet`. `--top-processes` and `--no-network-processes` are mutually
+exclusive. Invalid options and configuration are rejected before collection
+starts. In batch and replay modes, `--offline` prints locally without sending.
 
 ## Optional server delivery
 

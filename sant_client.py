@@ -1,19 +1,22 @@
-"""Display live SANT metrics, or inspect a single local host baseline."""
+"""Display SANT metrics, collect telemetry batches, or replay supplied data."""
 
 # This file connects command-line choices to the reusable SANT components.
 # Collection, scheduling and event delivery live in santlib; this entry point
 # decides which mode to run, where local output goes and how to shut down.
 
 import argparse
+import json
 import logging
 import signal
 import sys
+from collections.abc import Iterable
 from dataclasses import replace
 
 from santlib.client import SANTClient
 from santlib.config import ClientConfig
 from santlib.console import ConsoleReporter, LiveConsoleReporter
 from santlib.events import MonitoringEvent
+from santlib.telemetry import iter_telemetry_batches, print_telemetry_batch
 
 
 def get_host_sys() -> dict:
@@ -46,67 +49,24 @@ def generate_telemetry_batch(
     client: SANTClient | None = None,
     host_name: str | None = None,
     count: int = 60,
+    *,
+    replay: Iterable[dict] | None = None,
 ) -> list[dict]:
-    """Generates a batch of telemetry event dictionaries conforming to SANT detector requirements.
+    """Return one batch of live one-second readings or supplied replay events.
 
-    Args:
-        client: Optional active SANTClient instance.
-        host_name: Optional hostname override.
-        count: Number of telemetry events in the batch (default: 60).
-
-    Returns:
-        List of telemetry event dictionaries with timestamp, cpu, memory, process_list, os, and host.
+    ``client`` remains accepted for compatibility. Batch collection is separate
+    from its monitoring workers. Use ``iter_telemetry_batches`` for a stream of
+    batches; replay consumes supplied events without sampling or waiting.
     """
-    import platform
-    import socket
-    import psutil
-    from datetime import datetime, timezone, timedelta
-
-    # Resolve host metadata and system baseline.
-    host = host_name or socket.gethostname()
-    os_release = platform.release() or "24.1.0"
-    os_data = {
-        "name": platform.system() or "Darwin",
-        "version": os_release,
-        "architecture": platform.machine() or "arm64",
-    }
-
-    # Retrieve current processes.
-    processes = []
+    batches = iter_telemetry_batches(
+        replay=replay, batch_size=count, host_name=host_name,
+    )
     try:
-        for p in psutil.process_iter(["name"]):
-            name = p.info.get("name")
-            if name and name not in processes:
-                processes.append(name)
-    except Exception:
-        processes = ["python", "sshd", "launchd"]
-    if not processes:
-        processes = ["python", "sshd", "launchd"]
-
-    # Sample resource utilization metrics.
-    try:
-        cpu_base = float(psutil.cpu_percent(interval=None))
-    except Exception:
-        cpu_base = 15.0
-    try:
-        mem_base = float(psutil.virtual_memory().percent)
-    except Exception:
-        mem_base = 45.0
-
-    start_time = datetime.now(timezone.utc)
-    batch = []
-    for i in range(count):
-        snapshot = {
-            "host": host,
-            "timestamp": (start_time + timedelta(seconds=i)).isoformat(),
-            "cpu": max(0.0, min(100.0, cpu_base + (i % 7) - 3.0)),
-            "memory": max(0.0, min(100.0, mem_base + ((i % 5) - 2.0) * 0.5)),
-            "process_list": list(processes),
-            "os": dict(os_data),
-        }
-        batch.append(snapshot)
-
-    return batch
+        return next(batches)
+    except StopIteration as exc:
+        raise ValueError("Replay data must contain at least one batch") from exc
+    finally:
+        batches.close()
 
 
 def send_telemetry_batch(
@@ -128,9 +88,7 @@ def send_telemetry_batch(
         ConnectionError: If server delivery fails or returns an error status code.
     """
     import http.client
-    import json
-
-    body = json.dumps(batch, default=str).encode("utf-8")
+    body = json.dumps(batch, default=str, allow_nan=False).encode("utf-8")
     conn = http.client.HTTPConnection(server_host, server_port, timeout=10.0)
     try:
         conn.request(
@@ -197,8 +155,7 @@ def main(argv: list[str] | None = None) -> int:
     # argparse reads the process arguments, excluding the script name.
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", help="Path to a JSON client configuration")
-    # argparse rejects --once together with --monitor. The default live mode
-    # is selected after parsing, so neither switch is required for monitoring.
+    # Live monitoring is the default; the other modes are explicit choices.
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument(
         "--once", action="store_true",
@@ -207,6 +164,14 @@ def main(argv: list[str] | None = None) -> int:
     mode.add_argument(
         "--monitor", action="store_true",
         help="Continuously monitor system resources (default)",
+    )
+    mode.add_argument(
+        "--batch", action="store_true",
+        help="Collect 60 one-second telemetry events and send one batch",
+    )
+    mode.add_argument(
+        "--replay", metavar="PATH",
+        help="Replay a JSON array of events in complete 60-event batches",
     )
     parser.add_argument(
         "--offline", action="store_true", help="Disable server delivery",
@@ -219,12 +184,8 @@ def main(argv: list[str] | None = None) -> int:
         "--duration", type=float, help="Monitor for this many seconds",
     )
     parser.add_argument(
-        "--batch", action="store_true",
-        help="Generate a 60-event telemetry batch and deliver it to the server",
-    )
-    parser.add_argument(
         "--batch-size", type=int, default=60,
-        help="Number of telemetry events in a batch (default: 60)",
+        help="Events per detector batch (must be 60)",
     )
     # Full inventories involve additional OS queries and can produce large
     # payloads. These switches explicitly enable them in the configuration.
@@ -247,8 +208,8 @@ def main(argv: list[str] | None = None) -> int:
         "--no-network-processes", action="store_true",
         help="Disable the top network process list",
     )
-    # Choose a single local output format. Server delivery is configured
-    # independently and can accompany any of these local output choices.
+    # JSON and quiet control monitoring output; print-batch selects local
+    # batch output and overrides server delivery.
     output = parser.add_mutually_exclusive_group()
     output.add_argument(
         "--json", action="store_true",
@@ -257,10 +218,19 @@ def main(argv: list[str] | None = None) -> int:
     output.add_argument(
         "--quiet", action="store_true", help="Suppress local console output",
     )
+    output.add_argument(
+        "--print-batch", action="store_true",
+        help="Print telemetry batches as JSON instead of sending them",
+    )
     args = parser.parse_args(argv)
-    # --monitor is an explicit spelling of the default. Only --once changes
-    # the mode, so a duration or inventory switch also works without --monitor.
-    monitoring = not args.once
+    batch_mode = args.batch or args.replay is not None or args.print_batch
+    monitoring = not args.once and not batch_mode
+    if args.print_batch and (args.once or args.monitor):
+        parser.error("--print-batch cannot be combined with --once or --monitor")
+    if batch_mode and args.duration is not None:
+        parser.error("--duration applies only to monitoring")
+    if args.batch_size != 60:
+        parser.error("--batch-size must be 60 for the anomaly detectors")
     # These combinations span different argument groups and need separate
     # checks. Reject them before allocating a client or starting any workers;
     # baseline mode performs discovery without the monitoring inventories.
@@ -316,6 +286,48 @@ def main(argv: list[str] | None = None) -> int:
         # Present file, JSON and validation failures as command-line errors.
         # argparse prints the reason and exits with status 2.
         parser.error(str(exc))
+    if batch_mode:
+        # Replay never creates a monitoring client or starts its collectors.
+        # Printing takes precedence over any configured server destination.
+        try:
+            replay = None
+            if args.replay is not None:
+                with open(args.replay, encoding="utf-8") as replay_file:
+                    replay = json.load(replay_file)
+                if not isinstance(replay, list) or not replay:
+                    raise ValueError("Replay file must contain a nonempty JSON array")
+                if len(replay) % args.batch_size:
+                    raise ValueError("Replay file must contain a multiple of 60 events")
+            batches = iter_telemetry_batches(
+                replay=replay, batch_size=args.batch_size,
+            )
+            try:
+                for batch in batches:
+                    if args.print_batch or args.offline:
+                        if not args.quiet:
+                            print_telemetry_batch(batch)
+                    else:
+                        result = send_telemetry_batch(
+                            batch, server_host=config.server_host or "127.0.0.1",
+                            server_port=config.server_port,
+                        )
+                        if not args.quiet:
+                            if args.json:
+                                print(json.dumps(result, allow_nan=False))
+                            else:
+                                print(f"Sent {len(batch)} telemetry events: {result}")
+                    if replay is None:
+                        break
+            finally:
+                batches.close()
+        except KeyboardInterrupt:
+            return 0
+        except ConnectionError as exc:
+            logging.getLogger(__name__).error("Batch delivery failed: %s", exc)
+            return 1
+        except (OSError, ValueError, TypeError) as exc:
+            parser.error(str(exc))
+        return 0
     # Each sink accepts one MonitoringEvent. Reporters handle human-readable
     # output, while the two functions provide JSON and silent output modes.
     # The live reporter also handles terminals that require plain output.
@@ -347,22 +359,10 @@ def main(argv: list[str] | None = None) -> int:
             _enable_console_interrupts()
         for signum in (signal.SIGINT, signal.SIGTERM):
             old_handlers[signum] = signal.signal(signum, shutdown)
-        if args.batch or (args.server_host is not None and not args.once and args.duration is None):
-            # Batch mode: generate a 60-event telemetry batch and deliver it to the server.
-            target_host = args.server_host or (config.server_host if config.server_host else "127.0.0.1")
-            target_port = args.server_port or config.server_port or 8456
-            batch = generate_telemetry_batch(client=client, count=args.batch_size)
-            print(f"Generated telemetry batch of {len(batch)} events for host '{batch[0]['host']}'.")
-            result = send_telemetry_batch(batch, server_host=target_host, server_port=target_port)
-            print(f"Batch sent successfully! Server response: {result}")
-            return 0
-
         if monitoring:
             # The client starts its sampling/inventory/output workers and
             # waits for the duration or a stop request. None runs indefinitely.
-            m = client.run_once()
-            print("output: ", m)
-            #client.run(duration=args.duration)
+            client.run(duration=args.duration)
         else:
             # Discovery produces one local startup event, then returns.
             client.run_baseline()

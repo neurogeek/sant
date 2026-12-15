@@ -1,10 +1,10 @@
 """Unit tests for SANT Server plugin registration, model loading, and reloading."""
 
 import asyncio
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 import json
 import os
-from types import ModuleType
+from types import ModuleType, SimpleNamespace
 
 import pytest
 
@@ -34,6 +34,37 @@ def _make_server_config(
     cfg.NOTIFICATION_MANAGER = NotificationManagerConfig()
     cfg.SANT_PLUGINS = plugins if plugins is not None else list(server_config.SANT_PLUGINS)
     return cfg
+
+
+@pytest.fixture
+def mock_batch_collection(monkeypatch):
+    """Keep server integration tests independent of host data and real waits."""
+    import psutil
+
+    from santlib import telemetry
+
+    sample_number = 0
+
+    def snapshot(host_name=None):
+        nonlocal sample_number
+        timestamp = datetime(2026, 12, 14, tzinfo=timezone.utc) + timedelta(
+            seconds=sample_number,
+        )
+        sample_number += 1
+        return {
+            "host": host_name or "server-test-host",
+            "timestamp": timestamp.isoformat(),
+            "cpu": 25.0,
+            "memory": 40.0,
+            "process_list": ["python", "worker"],
+            "os": {"name": "Linux", "version": "6.8.0", "architecture": "x86_64"},
+        }
+
+    monkeypatch.setattr(telemetry, "collect_telemetry_snapshot", snapshot)
+    monkeypatch.setattr(psutil, "cpu_percent", lambda **kwargs: 0.0)
+    monkeypatch.setattr(telemetry, "time", SimpleNamespace(
+        monotonic=lambda: 0.0, sleep=lambda seconds: None,
+    ))
 
 
 class _MockWriter:
@@ -347,7 +378,7 @@ class TestSANTServer:
         assert triggered[0] in server.notification_manager.pending_alerts
         assert triggered[0].culprit == "unauthorized_malware"
 
-    def test_client_generate_telemetry_batch(self):
+    def test_client_generate_telemetry_batch(self, mock_batch_collection):
         """Verifies that generate_telemetry_batch creates a valid 60-event telemetry batch."""
         from sant_client import generate_telemetry_batch
 
@@ -377,7 +408,7 @@ class TestSANTServer:
 class TestServerAsyncClient:
     """Asynchronous end-to-end integration tests for SANT_Server request handling."""
 
-    def test_handle_client_ingests_valid_batch(self, tmp_path):
+    def test_handle_client_ingests_valid_batch(self, tmp_path, mock_batch_collection):
         """Verifies that handle_client parses and ingests a valid 60-event batch from client."""
         from sant_client import generate_telemetry_batch
 
@@ -408,7 +439,7 @@ class TestServerAsyncClient:
         finally:
             server.stop()
 
-    def test_handle_client_rejects_fewer_than_60_events(self, tmp_path):
+    def test_handle_client_rejects_fewer_than_60_events(self, tmp_path, mock_batch_collection):
         """Verifies that handle_client returns 400 Bad Request when batch has fewer than 60 events."""
         from sant_client import generate_telemetry_batch
 
