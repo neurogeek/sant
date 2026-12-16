@@ -1,7 +1,7 @@
 # Systems Agnostic Network Tool (SANT)
 
 **Project for AAI/CPE/EE 551 - Fall 2026**
-* David Szemple (`sdavid2@stevens.edu`) | SID: `<TODO: add Stevens ID>`
+* David Szemple (`sdavid2@stevens.edu`) | SID: 20045252
 * Jesus Rivero (`jrivero@stevens.edu`) | SID: 20045161
 
 ## Videos
