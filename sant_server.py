@@ -86,6 +86,11 @@ class SANT_Server:
         self.notification_manager.reload(self.config)
         self.notification_manager.start()
 
+        print('=' * 80)
+        print('Loaded Global Plugins: ', self.global_plugins)
+        print('Loaded Host Plugins: ', self.host_plugins)
+        print('=' * 80)
+
         # Mark server as initialized.
         self.initialized = True
 

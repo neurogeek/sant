@@ -302,9 +302,10 @@ def main(argv: list[str] | None = None) -> int:
                     raise ValueError("Replay file must contain a nonempty JSON array")
                 if len(replay) % args.batch_size:
                     raise ValueError("Replay file must contain a multiple of 60 events")
-            batches = iter_telemetry_batches(
-                replay=replay, batch_size=args.batch_size,
-            )
+            batch_kwargs = {"replay": replay, "batch_size": args.batch_size}
+            if args.host_name is not None:
+                batch_kwargs["host_name"] = args.host_name
+            batches = iter_telemetry_batches(**batch_kwargs)
             try:
                 for batch in batches:
                     if args.print_batch or args.offline:
@@ -363,18 +364,6 @@ def main(argv: list[str] | None = None) -> int:
             _enable_console_interrupts()
         for signum in (signal.SIGINT, signal.SIGTERM):
             old_handlers[signum] = signal.signal(signum, shutdown)
-        if args.batch or (args.server_host is not None and not args.once and args.duration is None):
-            # Batch mode: generate a 60-event telemetry batch and deliver it to the server.
-            target_host = args.server_host or (config.server_host if config.server_host else "127.0.0.1")
-            target_port = args.server_port or config.server_port or 8456
-            batch = generate_telemetry_batch(
-                client=client, host_name=args.host_name, count=args.batch_size
-            )
-            print(f"Generated telemetry batch of {len(batch)} events for host '{batch[0]['host']}'.")
-            result = send_telemetry_batch(batch, server_host=target_host, server_port=target_port)
-            print(f"Batch sent successfully! Server response: {result}")
-            return 0
-
         if monitoring:
             # The client starts its sampling/inventory/output workers and
             # waits for the duration or a stop request. None runs indefinitely.
